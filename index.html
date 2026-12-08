@@ -332,6 +332,13 @@ details.tool[open]>summary::after{content:"▲";}
 .linhas-grid input{padding:8px 6px;text-align:center;}
 
 
+.notif-btn{position:relative;font-size:16px;}
+.notif-badge{position:absolute;top:-5px;right:-5px;background:var(--danger);color:#fff;border-radius:999px;min-width:19px;height:19px;line-height:19px;padding:0 5px;font-size:11px;font-weight:800;text-align:center;box-shadow:0 0 0 2px #123321;}
+.sel-perm{flex:1;min-width:170px;padding:8px 10px;border:1.5px solid var(--line);border-radius:10px;background:#fff;font:inherit;font-size:14px;color:var(--ink);}
+.aviso-pend:empty{display:none;}
+.aviso-pend{background:#FFF7D6;border:1px solid #F1D774;border-radius:12px;padding:9px 11px;margin-bottom:10px;font-size:13px;line-height:1.35;}
+.aviso-pend .btn{margin-top:6px;}
+.mud-velho{color:var(--ink-soft);text-decoration:line-through;}
 .cfg-btn{background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.18);color:#fff;border-radius:999px;width:36px;height:36px;font-size:17px;display:flex;align-items:center;justify-content:center;flex:none;}
 
 
@@ -393,8 +400,9 @@ details.cat-det>summary{cursor:pointer;font-size:13px;font-weight:700;color:var(
       <label>Safra</label>
       <select id="gateSafra"></select>
     </div>
-    <div class="field-hint" style="margin-bottom:10px;">Não está na lista? Peça autorização ao desenvolvedor.</div>
+    <div class="field-hint" style="margin-bottom:10px;">Não está na lista? Peça ao Henrique (administrador) para cadastrar você.</div>
     <button class="btn btn-primary btn-block" id="gateBtn">Entrar</button>
+    <button class="btn btn-ghost btn-sm btn-block" id="gateEsqueci" hidden style="margin-top:6px;">Esqueci minha senha (administrador)</button>
   </div>
 </div>
 
@@ -407,6 +415,7 @@ details.cat-det>summary{cursor:pointer;font-size:13px;font-weight:700;color:var(
       <span class="consultor-dot"></span>
       <span id="consultorLabel"></span>
     </div>
+    <button id="btnNotif" class="cfg-btn notif-btn" title="Notificações" aria-label="Notificações">🔔<span class="notif-badge" id="notifBadge" hidden></span></button>
     <button id="btnConfig" class="cfg-btn" title="Configurações" aria-label="Configurações">⚙️</button>
   </div>
 
@@ -596,8 +605,16 @@ function uid(){ return 'c' + Date.now().toString(36) + Math.random().toString(36
 
 function num(v){
   if(v===null||v===undefined||v==="") return NaN;
-  const n = parseFloat(String(v).replace(',','.'));
-  return n;
+  if(typeof v==='number') return v;
+  let t = String(v).trim().replace(/\s+/g,'');
+  const iV = t.lastIndexOf(','), iP = t.lastIndexOf('.');
+  if(iV>=0 && iP>=0){
+    // os dois separadores: o último é o decimal (1.234,5 → 1234.5 · 1,234.5 → 1234.5)
+    t = iV > iP ? t.replace(/\./g,'').replace(',','.') : t.replace(/,/g,'');
+  } else if(iV>=0){
+    t = t.replace(',','.');
+  }
+  return parseFloat(t);
 }
 function fmt(n, casas){
   if(n===null||n===undefined||isNaN(n)) return "—";
@@ -646,11 +663,21 @@ function esc(s){
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 function toast(msg){
+  if(Date.now() < (toast._travaAte||0)) return; // um aviso fixo ainda está na tela
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.classList.add('show');
   clearTimeout(toast._h);
   toast._h = setTimeout(()=>t.classList.remove('show'), 2400);
+}
+
+// Aviso que fica ~3 s na tela sem ser trocado por outro (ex.: "alteração enviada").
+function toastFixo(msg){
+  toast._travaAte = 0;
+  toast(msg);
+  toast._travaAte = Date.now() + 2800;
+  clearTimeout(toast._h);
+  toast._h = setTimeout(()=>document.getElementById('toast').classList.remove('show'), 3400);
 }
 
 /* ---- Cálculos agronômicos ---- */
@@ -913,16 +940,25 @@ function initFirestore(){
   if(!isFirebaseConfigured()){
     console.warn("Firebase não configurado — rodando em modo local (sem sincronização entre consultores). Veja o guia de configuração.");
     setOnline(false);
+    subscribeSolicitacoes();
     renderAll();
     toast("⚠️ Configure o Firebase para sincronizar entre consultores (veja o guia)");
     return;
   }
   try{
     iniciarBanco();
-    if(!STATE.db) throw new Error('banco indisponível');
+    if(!STATE.db){
+      // biblioteca do Firebase não carregou: segue em modo local (nada é gravado no banco)
+      setOnline(false);
+      subscribeSolicitacoes();
+      renderAll();
+      toast("⚠️ Sem conexão com o banco — modo local");
+      return;
+    }
     subscribeCampos();
     subscribeCatalogo();
     subscribeTabelaDesconto();
+    subscribeSolicitacoes();
   }catch(e){
     console.error("Erro ao iniciar Firebase:", e);
     setOnline(false);
@@ -1018,7 +1054,7 @@ function subscribeCatalogo(){
       aplicarCatalogoLocal(itens, d.dono||null);
       // lista oficial da safra: substitui o que estiver salvo UMA vez por versão
       // (depois disso as alterações feitas no app — renomear, tirar, incluir — ficam valendo)
-      if(listaOficialItens(safra).length && d.oficialVersao!==OFICIAL_VERSAO[safra] && safra===STATE.safraAtual && (podeEditarProtocolo() || !d.dono)){
+      if(listaOficialItens(safra).length && d.oficialVersao!==OFICIAL_VERSAO[safra] && safra===STATE.safraAtual && !somenteLeitura() && (podeEditarProtocolo() || !d.dono)){
         await aplicarListaOficial();
       }
       renderAll();
@@ -1048,6 +1084,7 @@ function numeroCatalogo(nome){
   return it ? it.numero : null;
 }
 function podeEditarProtocolo(){
+  if(somenteLeitura()) return false;
   return !STATE.catalogoDono || mesmoConsultor(STATE.catalogoDono, STATE.consultor) || ehResponsavel();
 }
 /* Lista OFICIAL do protocolo por safra (ordem = nº do material). Entra sozinha
@@ -1165,6 +1202,7 @@ function abrirModalListaProtocolo(){
   document.getElementById('lpFechar').addEventListener('click', ()=>{ STATE.modalListaProtAberto = false; closeModal(); renderAll(); });
 }
 async function salvarCatalogo(itens, extra){
+  if(bloqueadoLeitura('alterar a lista do protocolo')) return false;
   if(!podeEditarProtocolo()){
     toast(`Protocolo lançado por ${STATE.catalogoDono} — só ele(a) pode alterar.`);
     return false;
@@ -1216,6 +1254,7 @@ function subscribeTabelaDesconto(){
     }, err=>{ console.error("Erro ao sincronizar tabela de desconto:", err); });
 }
 async function salvarTabelaDesconto(linhas){
+  if(bloqueadoLeitura('alterar a tabela de desconto')) return;
   STATE.tabelaDesconto = linhas;
   if(STATE.db) gravarSemEsperar(STATE.db.collection(CATALOGO_COLLECTION).doc(DESCONTO_CONFIG_DOC).set({ linhas }));
   const umid = document.getElementById('c_umid');
@@ -1322,6 +1361,7 @@ function blankCampo(){
 }
 
 async function criarCampo(dadosIniciais){
+  if(bloqueadoLeitura('criar campos')) return null;
   const campo = Object.assign(blankCampo(), dadosIniciais||{});
   if(!STATE.db){
     // modo local sem Firebase configurado — guarda só na memória/sessão
@@ -1336,30 +1376,77 @@ async function criarCampo(dadosIniciais){
 }
 
 function normNome(n){ return String(n||"").trim().toLowerCase(); }
-/* ---- Acesso: só consultores autorizados. Para liberar alguém novo, o
-   desenvolvedor acrescenta o nome nesta lista (e publica o app). ---- */
+/* ---- Acesso: usuários do app ----
+   - Os consultores da lista abaixo são a base (sempre existem).
+   - O administrador (Henrique) cadastra usuários novos em ⚙️ › Usuários e
+     permissões. Eles ficam no doc config_urtigao/usuarios, junto com a
+     permissão de cada um (inclusive dos consultores da base).
+   - Permissões: "visualizar" (só vê e gera relatórios) ou "editar" (lança os
+     próprios campos e pode PROPOR alterações nos campos de outros — a
+     alteração só vale depois que quem criou o campo aceitar).
+   - Ninguém é apagado: "desativar" só bloqueia a entrada; tudo o que a
+     pessoa lançou continua salvo. ---- */
 const CONSULTORES_AUTORIZADOS = ["Daniel","Gabriel","Murilo","Oraci","Henrique"];
+const USUARIOS_DOC = "usuarios";
+const LS_USUARIOS_LOCAL = "urtigao_usuarios_local";
+const PERMISSOES = {
+  admin:      { label:"Administrador", curto:"Administrador", icon:"👑" },
+  editar:     { label:"Visualizar e alterar", curto:"Altera", icon:"✏️" },
+  visualizar: { label:"Somente visualizar", curto:"Só visualiza", icon:"👁️" }
+};
 
 // outros nomes já usados no app que são a mesma pessoa
 const APELIDOS_CONSULTOR = { "luiz":"Henrique", "luiz henrique":"Henrique", "luiz henrique martinhago":"Henrique" };
 function semAcento(t){ return String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,''); }
 function canonNome(n){ const k = semAcento(normNome(n)); return semAcento(normNome(APELIDOS_CONSULTOR[k] || n)); }
 function mesmoConsultor(a,b){ return !!a && !!b && canonNome(a)===canonNome(b); }
-function nomeAutorizado(n){ return CONSULTORES_AUTORIZADOS.find(x=>mesmoConsultor(x,n)) || null; }
+function registroUsuario(nome){ return (STATE.usuariosCfg||{})[canonNome(nome)] || null; }
+function ehBase(nome){ return CONSULTORES_AUTORIZADOS.some(x=>mesmoConsultor(x,nome)); }
+// Lista completa: base + cadastrados pelo administrador, com permissão e situação.
+function listaUsuarios(){
+  const out = [];
+  CONSULTORES_AUTORIZADOS.forEach(n=>{
+    const r = registroUsuario(n), adm = mesmoConsultor(n, RESPONSAVEL);
+    let permissao = 'editar';
+    if(adm) permissao = 'admin';
+    else if(r && (r.permissao==='editar' || r.permissao==='visualizar')) permissao = r.permissao;
+    out.push({ nome:n, base:true, permissao, ativo: adm || !r || r.ativo!==false });
+  });
+  Object.entries(STATE.usuariosCfg||{}).forEach(([k, r])=>{
+    if(!r || !r.nome || out.some(u=>canonNome(u.nome)===k)) return;
+    out.push({ nome:r.nome, base:false, permissao: r.permissao==='editar' ? 'editar' : 'visualizar',
+      ativo: r.ativo!==false, criadoEm:r.criadoEm||'', criadoPor:r.criadoPor||'' });
+  });
+  return out;
+}
+function usuariosAtivos(){ return listaUsuarios().filter(u=>u.ativo); }
+function nomeAutorizado(n){ const u = usuariosAtivos().find(x=>mesmoConsultor(x.nome,n)); return u ? u.nome : null; }
+function permissaoDe(n){ const u = listaUsuarios().find(x=>mesmoConsultor(x.nome,n)); return u ? u.permissao : 'visualizar'; }
+function somenteLeitura(){ return !!STATE.consultor && permissaoDe(STATE.consultor)==='visualizar'; }
+function bloqueadoLeitura(acao){
+  if(!somenteLeitura()) return false;
+  toast(`👁️ Seu acesso é somente visualizar${acao ? ` — não é possível ${acao}` : ''}.`);
+  return true;
+}
 function listaSafras(){
   const y = new Date().getFullYear(), out = [];
   for(let a=2024; a<=y+4; a++) out.push(`${a}/${String((a+1)%100).padStart(2,'0')}`);
   return out;
 }
-function podeEditar(campo){
-  return !!campo && mesmoConsultor(campo.consultor, STATE.consultor);
-}
+function ehDono(campo){ return !!campo && mesmoConsultor(campo.consultor, STATE.consultor); }
+// Grava direto: só quem criou o campo (e que não esteja como "somente visualizar").
+function podeEditar(campo){ return ehDono(campo) && !somenteLeitura(); }
+// Pode PROPOR alteração no campo de outra pessoa (vai para aprovação de quem criou).
+function podePropor(campo){ return !!campo && !!STATE.consultor && !ehDono(campo) && !somenteLeitura(); }
+// O formulário fica liberado para digitar (gravando direto ou como pedido).
+function podeAlterarForm(campo){ return podeEditar(campo) || podePropor(campo); }
 
 // Grava só o array de chuvas — deliberadamente SEM a trava de podeEditar(),
 // já que qualquer consultor pode registrar a chuva do dia em qualquer
 // campo (é uma observação do tempo, não um dado do ensaio de propriedade
 // de quem cadastrou o campo).
 async function salvarChuva(campo, chuvas){
+  if(bloqueadoLeitura('lançar chuva')) return;
   const idx = STATE.campos.findIndex(c=>c.id===campo.id);
   if(idx===-1) return;
   const alvo = STATE.campos[idx];
@@ -1377,7 +1464,8 @@ async function salvarCampo(id, patch){
   if(idx===-1) return;
   const campo = STATE.campos[idx];
   if(!podeEditar(campo)){
-    toast("Este campo foi criado por outro consultor — edição bloqueada.");
+    if(podePropor(campo)) return await solicitarAlteracao(campo, patch, null);
+    toast(somenteLeitura() ? "👁️ Seu acesso é somente visualizar." : "Este campo foi criado por outro consultor — edição bloqueada.");
     return;
   }
   patch.updatedAt = new Date().toISOString();
@@ -1391,7 +1479,8 @@ async function salvarCampo(id, patch){
 
 async function salvarMaterial(campo, materialId, patch){
   if(!podeEditar(campo)){
-    toast("Este campo foi criado por outro consultor — edição bloqueada.");
+    if(podePropor(campo)) return await solicitarAlteracao(campo, null, { [materialId]: patch });
+    toast(somenteLeitura() ? "👁️ Seu acesso é somente visualizar." : "Este campo foi criado por outro consultor — edição bloqueada.");
     return;
   }
   // usa a versão mais recente do campo (evita apagar algo salvo depois que a tela abriu)
@@ -1448,7 +1537,10 @@ function iniciarBanco(){
   STATE.bancoIniciado = true;
   if(!isFirebaseConfigured() || typeof firebase==="undefined"){
     try{ STATE.acessos = JSON.parse(localStorage.getItem(LS_ACESSOS_LOCAL)||'{}'); }catch(e){ STATE.acessos = {}; }
+    try{ STATE.usuariosCfg = JSON.parse(localStorage.getItem(LS_USUARIOS_LOCAL)||'{}'); }catch(e){ STATE.usuariosCfg = {}; }
     STATE.acessosDoServidor = true;
+    STATE.usuariosDoServidor = true;
+    STATE.usuariosCarregados = true;
     return;
   }
   try{
@@ -1467,6 +1559,14 @@ function iniciarBanco(){
       atualizarDicaGate();
       verificarSenhaCriada();
     }, err=>{ console.error("Erro ao ler acessos:", err); });
+    // Usuários cadastrados pelo administrador e permissões de cada um
+    STATE.db.collection(CATALOGO_COLLECTION).doc(USUARIOS_DOC).onSnapshot(doc=>{
+      // primeiro uso neste celular sem nada guardado: espera a resposta do servidor
+      if(!doc.exists && doc.metadata.fromCache && navigator.onLine) return;
+      STATE.usuariosCfg = (doc.exists && doc.data().usuarios) || {};
+      STATE.usuariosDoServidor = !doc.metadata.fromCache;
+      aoCarregarUsuarios();
+    }, err=>{ console.error("Erro ao ler usuários:", err); STATE.usuariosCarregados = true; aoCarregarUsuarios(); });
   }catch(e){
     console.error("Erro ao iniciar Firebase:", e);
     STATE.db = null;
@@ -1477,6 +1577,34 @@ async function hashSenha(senha, sal){
   const dados = new TextEncoder().encode(`${sal}:${String(senha).trim()}`);
   const buf = await crypto.subtle.digest('SHA-256', dados);
   return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+/* Recuperação da senha do administrador sem mexer no Firebase: com o código de
+   recuperação (entregue só ao Henrique) a senha dele é apagada e ele cria outra.
+   Aqui fica só o "resumo" (hash) do código — o código em si não está no app. */
+const HASH_RECUPERACAO_ADMIN = "3213fc99846cec2078cac68f5779d603b15df95d5f1eb8fe1927d7b295501519";
+async function codigoRecuperacaoOk(cod){
+  const norm = String(cod||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+  return norm.length>=12 && (await hashSenha(norm, 'recuperacao-admin')) === HASH_RECUPERACAO_ADMIN;
+}
+function abrirRecuperarSenhaAdmin(aoConcluir){
+  openModal(`
+    <h3>🔑 Esqueci minha senha</h3>
+    <p class="field-hint" style="margin-bottom:10px;">Digite o <b>código de recuperação do administrador</b>. A senha antiga é apagada e você cria uma nova na hora. Nenhum dado do app é alterado.</p>
+    <div class="field"><label>Código de recuperação</label><input id="recCod" autocomplete="off" autocapitalize="characters" placeholder="URT-XXXX-XXXX-XXXX"></div>
+    <div class="field-hint" id="recErro" style="color:var(--danger);display:none;">Código incorreto.</div>
+    <button class="btn btn-primary btn-block" id="recOk">Continuar</button>
+    <button class="btn btn-block" style="margin-top:8px;" id="recCancelar">Cancelar</button>`);
+  const inp = document.getElementById('recCod');
+  setTimeout(()=>inp.focus(), 50);
+  document.getElementById('recCancelar').addEventListener('click', closeModal);
+  const ir = async ()=>{
+    if(!(await codigoRecuperacaoOk(inp.value))){ document.getElementById('recErro').style.display=''; inp.select(); return; }
+    if(STATE.db && !navigator.onLine){ toast("📴 Precisa de internet para trocar a senha"); return; }
+    redefinirSenha(RESPONSAVEL);
+    abrirCriarSenha({ nome: RESPONSAVEL, obrigatorio:true, aoConcluir: ()=>{ toast("Senha nova criada ✓"); if(aoConcluir) aoConcluir(); } });
+  };
+  document.getElementById('recOk').addEventListener('click', ir);
+  inp.addEventListener('keydown', e=>{ if(e.key==='Enter') ir(); });
 }
 function registroSenha(nome){ return (STATE.acessos||{})[canonNome(nome)] || null; }
 async function conferirSenhaDe(nome, senha){
@@ -1560,8 +1688,11 @@ function pedirSenha(titulo, mensagem, textoBotao){
       <div class="field-hint" id="senhaErro" style="color:var(--danger);display:none;">Senha incorreta.</div>
       <button class="btn btn-danger btn-block" id="senhaOk">${esc(textoBotao||'Excluir')}</button>
       <button class="btn btn-block" style="margin-top:8px;" id="senhaCancelar">Cancelar</button>
+      ${ehResponsavel() ? `<button class="btn btn-ghost btn-sm btn-block" style="margin-top:6px;" id="senhaEsqueci">Esqueci minha senha</button>` : ''}
     `);
     const inp = document.getElementById('senhaExcl');
+    const esq = document.getElementById('senhaEsqueci');
+    if(esq) esq.addEventListener('click', ()=>{ closeModal(); resolve(false); abrirRecuperarSenhaAdmin(()=>toast("Agora toque em excluir de novo e use a senha nova")); });
     setTimeout(()=>inp.focus(), 50);
     const tentar = async ()=>{
       if(await conferirSenhaDe(STATE.consultor, inp.value)){ closeModal(); resolve(true); }
@@ -1637,26 +1768,471 @@ async function zerarCampos(opts){
 }
 
 /* ---------------------------------------------------------------
+   ALTERAÇÕES COM APROVAÇÃO (🔔)
+   Quem tem a permissão "Visualizar e alterar" pode mudar dados de um campo
+   criado por outra pessoa, mas a mudança NÃO entra direto: vira um pedido
+   (coleção alteracoes_urtigao) e quem criou o campo recebe a notificação
+   para aceitar ou recusar. Só os valores que mudaram são guardados, item
+   por item; ao aceitar, só eles são gravados — o resto do campo fica como
+   está (nada do que já foi lançado é apagado).
+   Se quem criou o campo não tiver mais acesso, o administrador decide.
+------------------------------------------------------------------*/
+const ALTERACOES_COLLECTION = "alteracoes_urtigao";
+const ROTULOS_DADOS = {
+  fazenda:"Fazenda", produtor:"Produtor", safra:"Safra", dataPlantio:"Data de plantio",
+  lat:"Latitude", lng:"Longitude", gpsPrecisaoM:"Precisão do GPS (m)",
+  adubacaoFormulacao:"Adubação (formulação)", adubacaoDose:"Dose de adubo (kg/ha)",
+  espacamentoCm:"Espaçamento (cm)", sementesPorMetroPadrao:"Sementes/m (padrão)", comprimentoPadraoM:"Comprimento padrão (m)",
+  culturaAntecessora:"Cultura antecessora", culturaAntecessoraOutra:"Cultura antecessora (outra)",
+  potencialProdutivo:"Potencial produtivo", observacoes:"Observações", tipo:"Tipo do campo",
+  nome:"Nome do material", numero:"Nº", ordem:"Ordem de plantio", status:"Situação",
+  sementesPorMetro:"Sementes/m", comprimentoM:"Comprimento (m)", numeroLinhas:"Nº de linhas",
+  foraEstatistica:"Fora da estatística", motivoForaEstat:"Motivo (fora da estatística)",
+  estandeInicial:"Estande inicial", data:"Data", metrosAvaliados:"Metros avaliados", plantasContadas:"Plantas contadas",
+  engalhamento:"Engalhamento", nota:"Nota", sanidadeAltura:"Sanidade e altura", alturaCm:"Altura (cm)",
+  fotos:"Fotos", diagnosticos:"Ocorrências", doencas:"Doenças confirmadas",
+  colheita:"Colheita", linhasColhidas:"Linhas colhidas", larguraM:"Largura (m)", pesoColhidoKg:"Peso colhido (kg)",
+  umidadePct:"Umidade (%)", impurezaPct:"Impureza (%)", metodoCorrecao:"Método de correção",
+  descUmidadePct:"Desconto de umidade (%)", descImpurezaPct:"Desconto de impureza (%)", pmsG:"PMS (g)",
+  standFinal:"Estande final", acamamentoNota:"Nota de acamamento", chuvas:"Chuvas"
+};
+function ehObjetoSimples(v){ return v!==null && typeof v==='object' && !Array.isArray(v); }
+function normValor(v){ return (v===undefined || v==='') ? null : v; }
+function iguaisValor(a, b){ return JSON.stringify(normValor(a)) === JSON.stringify(normValor(b)); }
+// Lista o que mudou entre "antes" e "depois", folha por folha: [{ caminho, antes, depois }].
+// parcial = true: só as chaves presentes em "depois" contam (patch parcial).
+function diferencas(antes, depois, prefixo, parcial){
+  const out = [];
+  const junta = k => prefixo ? `${prefixo}.${k}` : k;
+  if(ehObjetoSimples(depois) && (ehObjetoSimples(antes) || antes==null)){
+    const a = antes || {};
+    const chaves = parcial ? Object.keys(depois) : Array.from(new Set(Object.keys(a).concat(Object.keys(depois))));
+    chaves.forEach(k=>{
+      if(k==='updatedAt' || (!prefixo && k==='id')) return;
+      out.push(...diferencas(a[k], depois[k], junta(k), false));
+    });
+    return out;
+  }
+  if(ehObjetoSimples(antes) && depois==null){
+    Object.keys(antes).forEach(k=>out.push(...diferencas(antes[k], null, junta(k), false)));
+    return out;
+  }
+  if(!iguaisValor(antes, depois)) out.push({ caminho:prefixo, antes:normValor(antes), depois:normValor(depois) });
+  return out;
+}
+function lerCaminho(obj, caminho){
+  return String(caminho).split('.').reduce((o,k)=> (o!=null && typeof o==='object') ? o[k] : undefined, obj);
+}
+// Devolve uma CÓPIA de obj com o valor gravado no caminho (cria os níveis que faltarem).
+function comCaminho(obj, caminho, valor){
+  const partes = String(caminho).split('.');
+  const raiz = ehObjetoSimples(obj) ? { ...obj } : {};
+  let cur = raiz;
+  for(let i=0;i<partes.length-1;i++){
+    const p = partes[i];
+    cur[p] = ehObjetoSimples(cur[p]) ? { ...cur[p] } : {};
+    cur = cur[p];
+  }
+  cur[partes[partes.length-1]] = valor;
+  return raiz;
+}
+function rotuloCaminho(c){ return String(c||'').split('.').map(p=>ROTULOS_DADOS[p]||p).join(' › '); }
+function fmtValorMudanca(v, caminho){
+  v = normValor(v);
+  if(v==null) return '—';
+  const ult = String(caminho||'').split('.').pop();
+  if(Array.isArray(v)) return v.length ? `${v.length} item(ns)` : 'nenhum';
+  if(typeof v==='boolean') return v ? 'Sim' : 'Não';
+  if((ult==='nota' || ult==='acamamentoNota') && typeof v==='number') return notaQualiLabel(v);
+  if(ult==='potencialProdutivo') return labelPotencialProdutivo(v) || String(v);
+  if(ult==='metodoCorrecao') return (METODOS_CORRECAO.find(m=>m.v===v)||{}).t || String(v);
+  if(typeof v==='number') return v.toLocaleString('pt-BR', { maximumFractionDigits:6 });
+  if(typeof v==='string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) return fmtDate(v);
+  if(typeof v==='object') return JSON.stringify(v).slice(0,80);
+  const t = String(v);
+  return t.length > 90 ? t.slice(0,90)+'…' : t;
+}
+function fmtDataHora(iso){
+  if(!iso) return '';
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? '' : d.toLocaleString('pt-BR', { day:'2-digit', month:'2-digit', year:'2-digit', hour:'2-digit', minute:'2-digit' });
+}
+
+// Cria o pedido. campoPatch: mudanças no campo; matPatches: { materialId: patch }.
+async function solicitarAlteracao(campo, campoPatch, matPatches){
+  const atual = STATE.campos.find(c=>c.id===campo.id) || campo;
+  campoPatch = Object.assign({}, campoPatch||{});
+  matPatches = Object.assign({}, matPatches||{});
+  delete campoPatch.updatedAt;
+  if(campoPatch.materiais){
+    // lista inteira de materiais (ex.: reordenar): vira mudança por material
+    const novos = campoPatch.materiais, velhos = atual.materiais||[];
+    const ids = l => l.map(m=>m.id).sort().join('|');
+    if(ids(novos)!==ids(velhos)){ toast(`Só ${atual.consultor} pode incluir ou tirar materiais deste campo.`); return false; }
+    novos.forEach(m=>{
+      const v = velhos.find(x=>x.id===m.id) || {};
+      const p = {};
+      Object.keys(m).forEach(k=>{ if(!iguaisValor(v[k], m[k])) p[k] = m[k]; });
+      if(Object.keys(p).length) matPatches[m.id] = Object.assign({}, matPatches[m.id]||{}, p);
+    });
+    delete campoPatch.materiais;
+  }
+  const mudancas = [];
+  diferencas(atual, campoPatch, '', true).forEach(d=>mudancas.push({ alvo:'campo', materialId:null, material:'', ...d }));
+  Object.entries(matPatches).forEach(([mid, p])=>{
+    const m = (atual.materiais||[]).find(x=>x.id===mid);
+    if(!m) return;
+    diferencas(m, p, '', true).forEach(d=>mudancas.push({ alvo:'material', materialId:mid, material: m.nome||'', ...d }));
+  });
+  if(!mudancas.length){ toast("Nada mudou em relação ao que já está salvo."); return false; }
+  const reg = semUndefined({
+    campoId: atual.id, fazenda: atual.fazenda||'', produtor: atual.produtor||'', safra: atual.safra||'',
+    tipoCampo: ehDifusao(atual) ? 'difusao' : 'protocolo',
+    dono: atual.consultor||'', donoKey: canonNome(atual.consultor),
+    solicitante: STATE.consultor, solicitanteKey: canonNome(STATE.consultor),
+    materiais: Array.from(new Set(mudancas.filter(m=>m.material).map(m=>m.material))),
+    mudancas, status:'pendente', criadoEm: new Date().toISOString(), vistoSolicitante:false
+  });
+  if(!STATE.db){
+    reg.id = uid();
+    (STATE.solicLocal = STATE.solicLocal||[]).push(reg);
+    recalcSolicLocal();
+  } else {
+    gravarSemEsperar(STATE.db.collection(ALTERACOES_COLLECTION).doc().set(reg));
+  }
+  toastFixo(`📨 Alteração enviada — ${atual.consultor} precisa aceitar para valer.`);
+  // a tela volta a mostrar os dados que valem hoje, com a faixa "aguardando aprovação"
+  setTimeout(()=>{ if(STATE.telaAtual!=='lancamento') renderAll(); else atualizarAvisosPendentes(); }, 0);
+  return true;
+}
+
+function paraAprovar(){
+  return (STATE.solicPendentes||[]).filter(s=>s.status==='pendente' && decideSolicitacao(s))
+    .sort((a,b)=>(a.criadoEm||'').localeCompare(b.criadoEm||''));
+}
+// Quem decide: quem criou o campo; se essa pessoa não tem mais acesso, o administrador.
+function decideSolicitacao(s){
+  return mesmoConsultor(s.dono, STATE.consultor) || (ehResponsavel() && !nomeAutorizado(s.dono));
+}
+function decisoesNaoVistas(){
+  return (STATE.minhasSolic||[]).filter(s=>(s.status==='aceita' || s.status==='recusada') && !s.vistoSolicitante);
+}
+function pendentesDoCampo(campoId, materialId){
+  return (STATE.solicPendentes||[]).filter(s=>s.status==='pendente' && s.campoId===campoId &&
+    (!materialId || (s.mudancas||[]).some(m=>m.materialId===materialId)));
+}
+
+function recalcSolicLocal(){
+  const l = STATE.solicLocal||[];
+  STATE.solicPendentes = l.filter(s=>s.status==='pendente');
+  STATE.minhasSolic = l.filter(s=>s.solicitanteKey===canonNome(STATE.consultor));
+  STATE.solicCarregadas = true;
+  aoMudarSolicitacoes();
+}
+function subscribeSolicitacoes(){
+  if(!STATE.consultor) return;
+  if(!STATE.db){ recalcSolicLocal(); return; }
+  if(STATE.unsubSolicA) STATE.unsubSolicA();
+  if(STATE.unsubSolicB) STATE.unsubSolicB();
+  STATE.unsubSolicA = STATE.db.collection(ALTERACOES_COLLECTION).where('status','==','pendente').onSnapshot(snap=>{
+    STATE.solicPendentes = snap.docs.map(d=>({ id:d.id, ...d.data() }));
+    STATE.solicCarregadas = true;
+    aoMudarSolicitacoes();
+  }, err=>{ console.error("Erro ao ler pedidos de alteração:", err); });
+  STATE.unsubSolicB = STATE.db.collection(ALTERACOES_COLLECTION).where('solicitanteKey','==', canonNome(STATE.consultor)).onSnapshot(snap=>{
+    STATE.minhasSolic = snap.docs.map(d=>({ id:d.id, ...d.data() }));
+    aoMudarSolicitacoes();
+  }, err=>{ console.error("Erro ao ler meus pedidos:", err); });
+}
+
+function avisar(titulo, corpo){
+  toastFixo(titulo);
+  try{
+    if(document.hidden && 'Notification' in window && Notification.permission==='granted' && navigator.serviceWorker){
+      navigator.serviceWorker.ready.then(r=>r.showNotification('Urtigão no Campo', { body: titulo + (corpo ? `\n${corpo}` : ''), icon:'icon-192.png', badge:'icon-192.png', tag:'urtigao-alteracoes' })).catch(()=>{});
+    }
+  }catch(e){}
+}
+function aoMudarSolicitacoes(){
+  const meus = paraAprovar(), dec = decisoesNaoVistas();
+  const ids = meus.map(s=>s.id).concat(dec.map(s=>s.id));
+  const vistos = STATE.notifIdsVistos;
+  if(vistos){
+    const novos = meus.filter(s=>!vistos.has(s.id)), novasDec = dec.filter(s=>!vistos.has(s.id));
+    if(novos.length){
+      const s0 = novos[0];
+      avisar(`🔔 ${s0.solicitante} pediu para alterar ${s0.fazenda||'um campo'}${novos.length>1?` (+${novos.length-1})`:''}`, 'Toque no sino 🔔 para aceitar ou recusar.');
+    } else if(novasDec.length){
+      const s0 = novasDec[0];
+      avisar(`${s0.status==='aceita'?'✅':'❌'} ${s0.decididoPor||s0.dono} ${s0.status==='aceita'?'aceitou':'recusou'} sua alteração em ${s0.fazenda||'um campo'}`);
+    }
+  } else if(STATE.solicCarregadas && (meus.length || dec.length)){
+    toastFixo(meus.length ? `🔔 Você tem ${meus.length} alteração(ões) para aprovar — toque no sino` : `🔔 ${dec.length} pedido(s) seu(s) já foram respondidos`);
+  }
+  if(STATE.solicCarregadas) STATE.notifIdsVistos = new Set([...(vistos||[]), ...ids]);
+  atualizarSino();
+  atualizarAvisosPendentes();
+  if(document.getElementById('notifWrap')) desenharNotificacoes();
+}
+function atualizarSino(){
+  const b = document.getElementById('notifBadge');
+  if(!b) return;
+  const n = paraAprovar().length + decisoesNaoVistas().length;
+  b.textContent = n > 99 ? '99+' : String(n);
+  b.hidden = n===0;
+}
+// Faixas amarelas dentro do campo / material / lançamento em lote.
+function htmlAvisoPendentes(campoId, materialId){
+  const campo = STATE.campos.find(c=>c.id===campoId);
+  if(!campo) return '';
+  const pend = pendentesDoCampo(campoId, materialId);
+  if(!pend.length) return '';
+  const meus = pend.filter(s=>mesmoConsultor(s.solicitante, STATE.consultor));
+  const decido = pend.filter(decideSolicitacao);
+  const onde = materialId ? 'neste material' : 'neste campo';
+  if(decido.length) return `🔔 <b>${decido.length} alteração(ões) ${onde}</b> esperando a sua aprovação (${esc(Array.from(new Set(decido.map(s=>s.solicitante))).join(', '))}).<br><button type="button" class="btn btn-sm btn-primary" data-abrirnotif="1">Ver e decidir</button>`;
+  if(meus.length) return `⏳ Você enviou <b>${meus.length} alteração(ões)</b> ${onde}. Os dados abaixo ainda são os atuais — a sua alteração entra quando <b>${esc(campo.consultor)}</b> aceitar.`;
+  return `⏳ Há ${pend.length} alteração(ões) ${onde} aguardando <b>${esc(campo.consultor)}</b> aceitar.`;
+}
+function atualizarAvisosPendentes(){
+  document.querySelectorAll('.aviso-pend').forEach(el=>{
+    el.innerHTML = htmlAvisoPendentes(el.dataset.campo, el.dataset.mat || null);
+    el.querySelectorAll('[data-abrirnotif]').forEach(b=>b.addEventListener('click', abrirNotificacoes));
+  });
+}
+function htmlPermissaoCampo(campo){
+  if(podeEditar(campo)) return '';
+  if(somenteLeitura()) return `<div class="field-hint" style="margin-bottom:10px;">👁️ Seu acesso é <b>somente visualizar</b>. Campo criado por <b>${esc(campo.consultor)}</b>.</div>`;
+  return `<div class="field-hint" style="margin-bottom:10px;">✏️ Campo criado por <b>${esc(campo.consultor)}</b>. Você pode alterar os dados, mas <b>cada alteração só vale depois que ${esc(campo.consultor)} aceitar</b> (chega para ele(a) no 🔔).</div>`;
+}
+function badgePermissaoCampo(campo){
+  if(podeEditar(campo)) return '';
+  return podePropor(campo) ? `<span class="badge badge-estande">Altera c/ aprovação</span>` : `<span class="badge badge-implantacao">Somente leitura</span>`;
+}
+
+function valorAtualMudanca(campo, m){
+  if(m.alvo==='material'){
+    const mat = (campo.materiais||[]).find(x=>x.id===m.materialId);
+    return mat ? lerCaminho(mat, m.caminho) : undefined;
+  }
+  return lerCaminho(campo, m.caminho);
+}
+function tabelaMudancas(s, conferirAtual){
+  const campo = STATE.campos.find(c=>c.id===s.campoId);
+  return `<div class="vstack" style="gap:6px;">${(s.mudancas||[]).map(m=>{
+      const agora = (conferirAtual && campo) ? valorAtualMudanca(campo, m) : undefined;
+      const mudou = conferirAtual && campo && !iguaisValor(agora, m.antes);
+      return `<div style="border:1px solid var(--line);border-radius:10px;padding:7px 10px;font-size:12.5px;line-height:1.35;">
+        <div style="color:var(--ink-soft);">${m.material ? `<b style="color:var(--ink);">${esc(m.material)}</b> · ` : ''}${esc(rotuloCaminho(m.caminho))}</div>
+        <div style="margin-top:2px;"><span class="mud-velho">${esc(fmtValorMudanca(m.antes, m.caminho))}</span> → <b>${esc(fmtValorMudanca(m.depois, m.caminho))}</b></div>
+        ${mudou ? `<div style="color:var(--danger);font-size:11.5px;margin-top:2px;">⚠️ Mudou depois do pedido — agora está: ${esc(fmtValorMudanca(agora, m.caminho))}</div>` : ''}
+      </div>`;
+    }).join('')}</div>`;
+}
+function cardSolicitacao(s){
+  const semDono = !mesmoConsultor(s.dono, STATE.consultor);
+  return `
+    <div class="card" style="margin-bottom:10px;padding:12px;">
+      <div><b>${esc(s.solicitante)}</b> quer alterar <b>${esc(s.fazenda||'campo sem nome')}</b>${s.produtor?` · ${esc(s.produtor)}`:''}</div>
+      <div class="field-hint" style="margin:2px 0 8px;">${fmtDataHora(s.criadoEm)} · ${(s.mudancas||[]).length} dado(s)${(s.materiais||[]).length?` · ${esc(s.materiais.join(', '))}`:''}${semDono?` · campo de ${esc(s.dono)} (sem acesso — decisão do administrador)`:''}</div>
+      ${tabelaMudancas(s, true)}
+      <div class="hstack" style="gap:8px;margin-top:10px;">
+        <button type="button" class="btn btn-sm btn-primary grow" data-aceitar="${esc(s.id)}">✅ Aceitar</button>
+        <button type="button" class="btn btn-sm btn-danger grow" data-recusar="${esc(s.id)}">❌ Recusar</button>
+      </div>
+      <button type="button" class="btn btn-sm btn-ghost btn-block" data-vercampo="${esc(s.campoId)}" style="margin-top:4px;">Abrir o campo</button>
+    </div>`;
+}
+const STATUS_PEDIDO = {
+  pendente:{ t:'⏳ Aguardando', cls:'badge-implantacao' }, aceita:{ t:'✅ Aceita', cls:'badge-colheita' },
+  recusada:{ t:'❌ Recusada', cls:'badge-danger' }, cancelada:{ t:'Cancelada', cls:'badge-estande' }
+};
+function cardMeuPedido(s){
+  const st = STATUS_PEDIDO[s.status] || STATUS_PEDIDO.pendente;
+  const novo = (STATE.notifDestaque||new Set()).has(s.id);
+  return `
+    <div class="card" style="margin-bottom:8px;padding:10px 12px;${novo?'border:2px solid var(--yellow);':''}">
+      <div class="hstack" style="justify-content:space-between;gap:8px;align-items:flex-start;">
+        <div><b>${esc(s.fazenda||'campo')}</b>${(s.materiais||[]).length?` · ${esc(s.materiais.join(', '))}`:''}
+          <div class="field-hint" style="margin:2px 0 0;">${fmtDataHora(s.criadoEm)} · ${s.status==='pendente' ? `esperando ${esc(s.dono)}` : s.decididoPor ? `por ${esc(s.decididoPor)} em ${fmtDataHora(s.decididoEm)}` : ''}</div>
+          ${s.motivo ? `<div class="field-hint" style="margin:2px 0 0;color:var(--ink);">Motivo: ${esc(s.motivo)}</div>` : ''}
+          ${s.obs ? `<div class="field-hint" style="margin:2px 0 0;">${esc(s.obs)}</div>` : ''}
+        </div>
+        <span class="badge ${st.cls}" style="flex:none;">${st.t}</span>
+      </div>
+      <details style="margin-top:6px;"><summary class="field-hint" style="cursor:pointer;">Ver o que foi pedido (${(s.mudancas||[]).length})</summary>${tabelaMudancas(s, false)}</details>
+      ${s.status==='pendente' ? `<button type="button" class="btn btn-sm btn-block" data-cancelar="${esc(s.id)}" style="margin-top:6px;">Cancelar pedido</button>` : ''}
+    </div>`;
+}
+function abrirNotificacoes(){
+  const naoVistas = decisoesNaoVistas();
+  STATE.notifDestaque = new Set(naoVistas.map(s=>s.id));
+  openModal(`<div id="notifWrap"></div>`);
+  desenharNotificacoes();
+  // respostas vistas: some o número do sino
+  naoVistas.forEach(s=>{
+    if(STATE.db) gravarSemEsperar(STATE.db.collection(ALTERACOES_COLLECTION).doc(s.id).update({ vistoSolicitante:true }));
+    else s.vistoSolicitante = true;
+  });
+  if(!STATE.db && naoVistas.length) recalcSolicLocal();
+}
+function desenharNotificacoes(){
+  const wrap = document.getElementById('notifWrap');
+  if(!wrap) return;
+  const aprovar = paraAprovar();
+  const meus = (STATE.minhasSolic||[]).slice().sort((a,b)=>(b.criadoEm||'').localeCompare(a.criadoEm||'')).slice(0,30);
+  const pedirPermissao = ('Notification' in window) && Notification.permission==='default';
+  wrap.innerHTML = `
+    <h3>🔔 Notificações</h3>
+    ${pedirPermissao ? `<button type="button" class="btn btn-sm btn-block" id="notifAtivar" style="margin-bottom:10px;">📲 Avisar também na tela do celular</button>` : ''}
+    <div class="section-title" style="margin-top:0;">Esperando a sua aprovação (${aprovar.length})</div>
+    ${aprovar.length ? aprovar.map(cardSolicitacao).join('') : `<div class="field-hint" style="margin-bottom:8px;">Nenhuma alteração esperando por você.</div>`}
+    <div class="section-title">Pedidos que você fez</div>
+    ${meus.length ? meus.map(cardMeuPedido).join('') : `<div class="field-hint">Você ainda não pediu alterações em campos de outros consultores.</div>`}
+    <button type="button" class="btn btn-primary btn-block" style="margin-top:14px;" id="notifFechar">Fechar</button>`;
+  document.getElementById('notifFechar').addEventListener('click', closeModal);
+  const at = document.getElementById('notifAtivar');
+  if(at) at.addEventListener('click', ()=>{
+    Notification.requestPermission().then(p=>{ toast(p==='granted' ? 'Avisos ativados ✓' : 'Avisos não autorizados neste celular'); desenharNotificacoes(); });
+  });
+  const acha = id => (STATE.solicPendentes||[]).concat(STATE.minhasSolic||[]).find(s=>s.id===id);
+  wrap.querySelectorAll('[data-aceitar]').forEach(b=>b.addEventListener('click', async ()=>{
+    const s = acha(b.dataset.aceitar); if(!s) return;
+    b.disabled = true;
+    await aceitarSolicitacao(s);
+  }));
+  wrap.querySelectorAll('[data-recusar]').forEach(b=>b.addEventListener('click', ()=>{
+    const s = acha(b.dataset.recusar); if(!s) return;
+    const motivo = prompt(`Recusar a alteração de ${s.solicitante}?\nSe quiser, escreva o motivo (ele/ela vai ver):`, '');
+    if(motivo===null) return;
+    decidirSolicitacao(s, 'recusada', motivo.trim());
+    toast('Alteração recusada — nada foi mudado no campo');
+  }));
+  wrap.querySelectorAll('[data-cancelar]').forEach(b=>b.addEventListener('click', ()=>{
+    const s = acha(b.dataset.cancelar); if(!s) return;
+    if(!confirm('Cancelar este pedido de alteração?')) return;
+    decidirSolicitacao(s, 'cancelada', '');
+    toast('Pedido cancelado');
+  }));
+  wrap.querySelectorAll('[data-vercampo]').forEach(b=>b.addEventListener('click', ()=>{
+    const c = STATE.campos.find(x=>x.id===b.dataset.vercampo);
+    if(!c){ toast('Este campo não existe mais'); return; }
+    closeModal(); abrirCampo(c.id);
+  }));
+}
+function decidirSolicitacao(s, status, motivo, extra){
+  const dados = Object.assign({ status, decididoEm:new Date().toISOString(), decididoPor:STATE.consultor, vistoSolicitante: status==='cancelada' }, motivo ? { motivo } : {}, extra||{});
+  if(!STATE.db){ Object.assign((STATE.solicLocal||[]).find(x=>x.id===s.id)||s, dados); recalcSolicLocal(); return; }
+  gravarSemEsperar(STATE.db.collection(ALTERACOES_COLLECTION).doc(s.id).update(dados));
+}
+async function aceitarSolicitacao(s){
+  const campo = STATE.campos.find(c=>c.id===s.campoId);
+  if(!campo){
+    decidirSolicitacao(s, 'recusada', 'O campo não existe mais.');
+    toast('O campo foi excluído — pedido encerrado');
+    return;
+  }
+  if(!decideSolicitacao(s)){ toast('Só quem criou o campo pode aceitar.'); return; }
+  const patch = {};
+  let materiais = null;
+  const faltando = [];
+  (s.mudancas||[]).forEach(m=>{
+    if(m.alvo==='material'){
+      materiais = materiais || (campo.materiais||[]).slice();
+      const i = materiais.findIndex(x=>x.id===m.materialId);
+      if(i===-1){ if(!faltando.includes(m.material)) faltando.push(m.material||'material'); return; }
+      materiais[i] = comCaminho(materiais[i], m.caminho, m.depois);
+    } else {
+      const partes = String(m.caminho).split('.');
+      const topo = partes[0], resto = partes.slice(1).join('.');
+      patch[topo] = resto ? comCaminho(patch[topo] !== undefined ? patch[topo] : campo[topo], resto, m.depois) : m.depois;
+    }
+  });
+  if(materiais) patch.materiais = materiais;
+  patch.updatedAt = new Date().toISOString();
+  const extra = faltando.length ? { obs:`Materiais que não existem mais no campo (ignorados): ${faltando.join(', ')}` } : {};
+  const decisao = Object.assign({ status:'aceita', decididoEm:patch.updatedAt, decididoPor:STATE.consultor, vistoSolicitante:false }, extra);
+  if(!STATE.db){
+    Object.assign(campo, patch);
+    Object.assign((STATE.solicLocal||[]).find(x=>x.id===s.id)||s, decisao);
+    recalcSolicLocal();
+    renderAll();
+  } else {
+    // as duas gravações juntas: ou entram as duas, ou nenhuma
+    const lote = STATE.db.batch();
+    lote.update(STATE.db.collection(FIRESTORE_COLLECTION).doc(campo.id), semUndefined(patch));
+    lote.update(STATE.db.collection(ALTERACOES_COLLECTION).doc(s.id), decisao);
+    gravarSemEsperar(lote.commit());
+  }
+  toast('Alteração aceita ✓ — já está valendo no campo');
+}
+
+/* ---------------------------------------------------------------
    5) PORTA DE ENTRADA (nome do consultor)
 ------------------------------------------------------------------*/
 function initGate(){
   iniciarBanco();
-  const saved = loadConsultorLocal();
-  const autorizado = saved && saved.nome && nomeAutorizado(saved.nome);
-  if(autorizado){
-    STATE.consultor = autorizado;
-    // Safra 2026/27 passa a ser a padrão — quem ainda estava em 2025/26 é migrado.
-    STATE.safraAtual = (!saved.safra || saved.safra==="2025/26") ? SAFRA_PADRAO : saved.safra;
-    if(saved.safra!==STATE.safraAtual || saved.nome!==autorizado) saveConsultorLocal({ nome:autorizado, safra:STATE.safraAtual });
-    showApp();
-    return;
-  }
-  if(saved && saved.nome) toast(`"${saved.nome}" não está autorizado — escolha um nome da lista.`);
-  document.getElementById('gateNome').innerHTML = `<option value="">— Selecione seu nome —</option>` + CONSULTORES_AUTORIZADOS.map(n=>`<option>${esc(n)}</option>`).join('');
+  preencherGateNomes();
   document.getElementById('gateSenha').addEventListener('keydown', e=>{ if(e.key==='Enter') onGateSubmit(); });
   document.getElementById('gateNome').addEventListener('change', atualizarDicaGate);
   document.getElementById('gateSafra').innerHTML = listaSafras().map(sf=>`<option ${sf===SAFRA_PADRAO?'selected':''}>${sf}</option>`).join('');
   document.getElementById('gateBtn').addEventListener('click', onGateSubmit);
+  const atualizarEsqueci = ()=>{ document.getElementById('gateEsqueci').hidden = !mesmoConsultor(document.getElementById('gateNome').value, RESPONSAVEL); };
+  document.getElementById('gateNome').addEventListener('change', atualizarEsqueci);
+  document.getElementById('gateEsqueci').addEventListener('click', ()=>abrirRecuperarSenhaAdmin(()=>{
+    const safra = document.getElementById('gateSafra').value || SAFRA_PADRAO;
+    STATE.consultor = RESPONSAVEL; STATE.safraAtual = safra; saveConsultorLocal({ nome:RESPONSAVEL, safra }); showApp();
+  }));
+  const saved = loadConsultorLocal();
+  if(saved && saved.nome){
+    if(entrarLembrado(saved)) return;
+    // usuário cadastrado pelo administrador: espera a lista de usuários carregar
+    if(!STATE.usuariosCarregados){ STATE.loginPendente = saved; return; }
+    toast(`"${saved.nome}" não está autorizado — escolha um nome da lista.`);
+  }
+}
+// Entra direto com o nome lembrado neste celular (se ainda tiver acesso).
+function entrarLembrado(saved){
+  const autorizado = saved && saved.nome && nomeAutorizado(saved.nome);
+  if(!autorizado) return false;
+  STATE.consultor = autorizado;
+  // Safra 2026/27 passa a ser a padrão — quem ainda estava em 2025/26 é migrado.
+  STATE.safraAtual = (!saved.safra || saved.safra==="2025/26") ? SAFRA_PADRAO : saved.safra;
+  if(saved.safra!==STATE.safraAtual || saved.nome!==autorizado) saveConsultorLocal({ nome:autorizado, safra:STATE.safraAtual });
+  showApp();
+  return true;
+}
+function preencherGateNomes(){
+  const sel = document.getElementById('gateNome');
+  if(!sel) return;
+  const atual = sel.value;
+  const nomes = usuariosAtivos().map(u=>u.nome).sort((a,b)=>a.localeCompare(b,'pt-BR'));
+  sel.innerHTML = `<option value="">— Selecione seu nome —</option>` + nomes.map(n=>`<option ${n===atual?'selected':''}>${esc(n)}</option>`).join('');
+}
+function atualizarRotuloConsultor(){
+  const el = document.getElementById('consultorLabel');
+  if(el) el.textContent = `${somenteLeitura() ? '👁️ ' : ''}${STATE.consultor} · ${STATE.safraAtual}`;
+}
+// Chamado sempre que a lista de usuários/permissões muda no banco.
+function aoCarregarUsuarios(){
+  STATE.usuariosCarregados = true;
+  preencherGateNomes();
+  atualizarDicaGate();
+  const app = document.getElementById('app');
+  if(STATE.loginPendente && app && app.hidden){
+    const p = STATE.loginPendente; STATE.loginPendente = null;
+    if(!entrarLembrado(p)) toast(`"${p.nome}" não está autorizado — escolha um nome da lista.`);
+    return;
+  }
+  if(STATE.consultor && app && !app.hidden){
+    if(!nomeAutorizado(STATE.consultor) && STATE.usuariosDoServidor){
+      toast("Seu acesso foi desativado pelo administrador.");
+      setTimeout(trocarConsultor, 1800);
+      return;
+    }
+    atualizarRotuloConsultor();
+    renderAll();
+  }
 }
 async function onGateSubmit(){
   const nome = nomeAutorizado(document.getElementById('gateNome').value);
@@ -1677,8 +2253,9 @@ async function onGateSubmit(){
 function showApp(){
   document.getElementById('gate').hidden = true;
   document.getElementById('app').hidden = false;
-  document.getElementById('consultorLabel').textContent = `${STATE.consultor} · ${STATE.safraAtual}`;
+  atualizarRotuloConsultor();
   document.getElementById('btnConfig').addEventListener('click', abrirConfiguracoes);
+  document.getElementById('btnNotif').addEventListener('click', abrirNotificacoes);
   document.querySelector('.consultor-chip').addEventListener('click', abrirSeletorSafra);
   document.getElementById('fabNovo').addEventListener('click', ()=>abrirNovoCampo(STATE.telaAtual==="difusao" ? "difusao" : "protocolo"));
   document.querySelectorAll('#mainTabs .tab').forEach(btn=>{
@@ -1716,7 +2293,7 @@ function renderAll(){
     // (ex: #m_sementes existe tanto na aba de material quanto no lançamento em lote).
     if(el.hidden) el.innerHTML = "";
   });
-  document.getElementById('fabNovo').hidden = !(tela==="dashboard" || tela==="protocolos" || tela==="difusao");
+  document.getElementById('fabNovo').hidden = somenteLeitura() || !(tela==="dashboard" || tela==="protocolos" || tela==="difusao");
   // Aba destacada: campo/material abertos pertencem à lista de onde vieram.
   const tabAtiva = (tela==="campo"||tela==="material") ? STATE.origemLista : tela;
   document.querySelectorAll('#mainTabs .tab').forEach(b=>b.classList.toggle('active', b.dataset.maintab===tabAtiva));
@@ -1752,7 +2329,7 @@ function abrirSeletorSafra(){
   document.querySelectorAll('[data-escsafra]').forEach(b=>b.addEventListener('click', ()=>{
     STATE.safraAtual = b.dataset.escsafra;
     saveConsultorLocal({ nome:STATE.consultor, safra:STATE.safraAtual });
-    document.getElementById('consultorLabel').textContent = `${STATE.consultor} · ${STATE.safraAtual}`;
+    atualizarRotuloConsultor();
     STATE.lancCampoId = null; STATE.chuvaCampoId = null;
     if(STATE.db) subscribeCatalogo(); else aplicarCatalogoLocal((STATE.catalogoLocalPorSafra||{})[STATE.safraAtual]||[], null);
     closeModal(); STATE.telaAtual = 'dashboard'; renderAll();
@@ -2173,7 +2750,7 @@ function renderProtocolos(){
   const base = camposProtocolo().filter(daSafra);
   const t = (STATE.protBusca||'').trim().toLowerCase();
   const lista = base.filter(c=>{
-    if(STATE.protSoMeus && !podeEditar(c)) return false;
+    if(STATE.protSoMeus && !ehDono(c)) return false;
     if(!t) return true;
     return [c.fazenda,c.produtor,c.consultor,c.safra,materiaisAtivos(c).map(m=>m.nome).join(' ')].join(' ').toLowerCase().includes(t);
   });
@@ -2239,6 +2816,8 @@ async function gerarBackup(incluirFotos){
     dados.config = cf.docs.map(d=>({ id:d.id, ...d.data() }));
     const sf = await STATE.db.collection(FOTOS_COLLECTION).get();
     dados.fotos = sf.docs.map(d=>({ id:d.id, ...d.data() })).filter(f=> incluirFotos || f.refItem); // base de referência sempre vai
+    try{ const sa = await STATE.db.collection(ALTERACOES_COLLECTION).get(); dados.alteracoes = sa.docs.map(d=>({ id:d.id, ...d.data() })); }
+    catch(e){ console.warn('Backup sem os pedidos de alteração:', e); }
   } else {
     dados.campos = STATE.campos.map(c=>semUndefined(c));
     dados.config = Object.entries(STATE.catalogoLocalPorSafra||{}).map(([sf,itens])=>({ id:docCatalogo(sf), itens, safra:sf }))
@@ -2267,6 +2846,7 @@ async function restaurarBackup(dados){
     await gravarEmLotes(FIRESTORE_COLLECTION, dados.campos, 100);
     await gravarEmLotes(CATALOGO_COLLECTION, dados.config||[], 100);
     await gravarEmLotes(FOTOS_COLLECTION, dados.fotos||[], 20); // fotos são grandes: lotes pequenos
+    if(Array.isArray(dados.alteracoes) && dados.alteracoes.length) await gravarEmLotes(ALTERACOES_COLLECTION, dados.alteracoes, 100);
   } else {
     dados.campos.forEach(c=>{ const i = STATE.campos.findIndex(x=>x.id===c.id); if(i>=0) STATE.campos[i] = c; else STATE.campos.push(c); });
     (dados.config||[]).forEach(c=>{ if(Array.isArray(c.itens) && c.safra){ STATE.catalogoLocalPorSafra = STATE.catalogoLocalPorSafra||{}; STATE.catalogoLocalPorSafra[c.safra] = c.itens; } if(c.id===DESCONTO_CONFIG_DOC) STATE.tabelaDesconto = c.linhas||[]; });
@@ -2360,34 +2940,102 @@ function abrirComoInstalar(){
   const b = document.getElementById('instAgora'); if(b) b.addEventListener('click', ()=>{ closeModal(); instalarApp(); });
 }
 
-function abrirGerenciarSenhas(){
+function salvarUsuarioCfg(nome, dados){
+  const k = canonNome(nome), ant = registroUsuario(nome) || {};
+  const reg = Object.assign({}, ant, dados, { nome: ant.nome || nome, atualizadoEm: new Date().toISOString(), atualizadoPor: STATE.consultor });
+  STATE.usuariosCfg = { ...(STATE.usuariosCfg||{}), [k]: reg };
+  if(STATE.db) gravarSemEsperar(STATE.db.collection(CATALOGO_COLLECTION).doc(USUARIOS_DOC).set({ usuarios: { [k]: reg } }, { merge:true }));
+  else { try{ localStorage.setItem(LS_USUARIOS_LOCAL, JSON.stringify(STATE.usuariosCfg)); }catch(e){} }
+}
+function cardUsuario(u){
+  const r = registroSenha(u.nome), adm = u.permissao==='admin';
+  return `
+    <div style="padding:10px 0;border-bottom:1px solid var(--line);${u.ativo?'':'opacity:.65;'}">
+      <div class="hstack" style="justify-content:space-between;gap:8px;align-items:flex-start;">
+        <div><b>${esc(u.nome)}</b> ${!u.ativo?'<span class="badge badge-danger">Desativado</span>':''}
+          <div class="field-hint" style="margin:2px 0 0;">${r ? `🔑 senha criada em ${fmtDate((r.atualizadoEm||'').slice(0,10))}` : '🔑 ainda não criou a senha'}${!u.base && u.criadoEm ? ` · cadastrado em ${fmtDate(u.criadoEm.slice(0,10))}` : ''}</div>
+        </div>
+        ${adm ? `<span class="badge badge-colheita" style="flex:none;">👑 Administrador</span>` : `<span class="badge ${u.permissao==='editar'?'badge-estande':'badge-implantacao'}" style="flex:none;">${PERMISSOES[u.permissao].icon} ${PERMISSOES[u.permissao].curto}</span>`}
+      </div>
+      ${adm ? '' : `
+      <div class="hstack" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+        <select data-uperm="${esc(u.nome)}" class="sel-perm" ${u.ativo?'':'disabled'}>
+          <option value="visualizar" ${u.permissao==='visualizar'?'selected':''}>👁️ Somente visualizar</option>
+          <option value="editar" ${u.permissao==='editar'?'selected':''}>✏️ Visualizar e alterar</option>
+        </select>
+        <button type="button" class="btn btn-sm ${u.ativo?'btn-danger':'btn-primary'}" data-uativo="${esc(u.nome)}">${u.ativo?'Desativar':'Reativar'}</button>
+        ${r && u.ativo ? `<button type="button" class="btn btn-sm" data-redef="${esc(u.nome)}">Redefinir senha</button>` : ''}
+      </div>`}
+    </div>`;
+}
+function abrirGerenciarUsuarios(){
   if(!ehResponsavel()) return;
+  const ordemPerm = { admin:0, editar:1, visualizar:2 };
+  const lista = listaUsuarios().sort((a,b)=> (b.ativo-a.ativo) || (ordemPerm[a.permissao]-ordemPerm[b.permissao]) || a.nome.localeCompare(b.nome,'pt-BR'));
   openModal(`
-    <h3>👥 Senhas dos consultores</h3>
-    <p class="field-hint" style="margin-bottom:8px;">As senhas não ficam visíveis para ninguém. "Redefinir" apaga a senha do consultor: no próximo acesso ele entra com a senha padrão e cria uma nova.</p>
-    ${CONSULTORES_AUTORIZADOS.map(n=>{ const r = registroSenha(n); return `
-      <div class="hstack" style="justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--line);">
-        <div><b>${esc(n)}</b><div class="field-hint" style="margin:2px 0 0;">${r ? `✓ senha criada em ${fmtDate((r.atualizadoEm||'').slice(0,10))}` : 'ainda não criou a senha'}</div></div>
-        ${r && !mesmoConsultor(n, STATE.consultor) ? `<button type="button" class="btn btn-sm btn-danger" data-redef="${esc(n)}">Redefinir</button>` : ''}
-      </div>`; }).join('')}
-    <button class="btn btn-block" style="margin-top:12px;" id="gsFechar">Fechar</button>`);
-  document.getElementById('gsFechar').addEventListener('click', closeModal);
+    <h3>👥 Usuários e permissões</h3>
+    <p class="field-hint" style="margin-bottom:10px;">Só você (administrador) vê esta tela. Desativar não apaga nada: a pessoa só deixa de entrar, e tudo o que ela lançou continua salvo.</p>
+    <div class="card" style="padding:12px;margin-bottom:6px;">
+      <div class="section-title" style="margin-top:0;">➕ Adicionar usuário</div>
+      <div class="field"><label>Nome</label><input id="nuNome" placeholder="Ex.: João" autocomplete="off" maxlength="40"></div>
+      <div class="field"><label>Permissão</label>
+        <select id="nuPerm">
+          <option value="visualizar">👁️ Somente visualizar</option>
+          <option value="editar">✏️ Visualizar e alterar</option>
+        </select></div>
+      <div class="field-hint" id="nuErro" style="color:var(--danger);display:none;margin-bottom:6px;"></div>
+      <button type="button" class="btn btn-primary btn-block" id="nuAdd">Adicionar usuário</button>
+      <div class="field-hint" style="margin-top:6px;">No primeiro acesso a pessoa escolhe o nome na tela de entrada, digita a senha padrão <b>${esc(SENHA_PRIMEIRO_ACESSO)}</b> e cria a própria senha.</div>
+    </div>
+    <div class="section-title">Usuários (${lista.filter(u=>u.ativo).length} ativos)</div>
+    ${lista.map(cardUsuario).join('')}
+    <div class="field-hint" style="margin-top:10px;">✏️ <b>Visualizar e alterar</b>: lança os próprios campos e pode alterar campos de outros consultores — cada alteração só vale depois que quem criou o campo aceitar (chega no 🔔).<br>👁️ <b>Somente visualizar</b>: vê tudo e gera relatórios, mas não lança nem altera nada.</div>
+    <button type="button" class="btn btn-block" style="margin-top:12px;" id="guFechar">Fechar</button>`);
+  document.getElementById('guFechar').addEventListener('click', closeModal);
+  const erro = t=>{ const e = document.getElementById('nuErro'); e.textContent = t; e.style.display = ''; };
+  document.getElementById('nuAdd').addEventListener('click', ()=>{
+    const nome = document.getElementById('nuNome').value.trim().replace(/\s+/g,' ');
+    const permissao = document.getElementById('nuPerm').value;
+    if(nome.length < 2){ erro("Digite o nome (pelo menos 2 letras)."); return; }
+    const existente = listaUsuarios().find(u=>mesmoConsultor(u.nome, nome));
+    if(existente){ erro(existente.ativo ? `"${existente.nome}" já está cadastrado.` : `"${existente.nome}" já existe e está desativado — toque em Reativar na lista.`); return; }
+    if(!exigeInternet('cadastrar usuários')) return;
+    salvarUsuarioCfg(nome, { nome, permissao, ativo:true, criadoEm:new Date().toISOString(), criadoPor:STATE.consultor });
+    toast(`${nome} cadastrado(a) ✓ — senha do primeiro acesso: ${SENHA_PRIMEIRO_ACESSO}`);
+    abrirGerenciarUsuarios();
+  });
+  document.querySelectorAll('[data-uperm]').forEach(sel=>sel.addEventListener('change', ()=>{
+    salvarUsuarioCfg(sel.dataset.uperm, { permissao: sel.value });
+    toast(`${sel.dataset.uperm}: ${PERMISSOES[sel.value].label} ✓`);
+    abrirGerenciarUsuarios();
+  }));
+  document.querySelectorAll('[data-uativo]').forEach(b=>b.addEventListener('click', ()=>{
+    const nome = b.dataset.uativo;
+    const u = listaUsuarios().find(x=>x.nome===nome);
+    if(!u) return;
+    if(u.ativo && !confirm(`Desativar ${nome}? Ele(a) não vai conseguir entrar no app. Tudo o que já lançou continua salvo e você pode reativar quando quiser.`)) return;
+    salvarUsuarioCfg(nome, { ativo: !u.ativo });
+    toast(u.ativo ? `${nome} desativado(a)` : `${nome} reativado(a) ✓`);
+    abrirGerenciarUsuarios();
+  }));
   document.querySelectorAll('[data-redef]').forEach(b=>b.addEventListener('click', async ()=>{
     const nome = b.dataset.redef;
     const ok = await pedirSenha("Redefinir senha", `Apagar a senha de <b>${esc(nome)}</b>? Ele(a) vai entrar com a senha padrão e criar uma nova.`, "Redefinir");
     if(ok){ redefinirSenha(nome); toast(`Senha de ${nome} redefinida`); }
-    abrirGerenciarSenhas();
+    abrirGerenciarUsuarios();
   }));
 }
+// nome antigo (compatibilidade)
+function abrirGerenciarSenhas(){ abrirGerenciarUsuarios(); }
 
 /* ---- ⚙️ Configurações ---- */
 function abrirConfiguracoes(){
   openModal(`
     <h3>⚙️ Configurações</h3>
-    <div class="field-hint" style="margin-bottom:12px;">Consultor: <b>${esc(STATE.consultor)}</b> · Safra: <b>${esc(STATE.safraAtual)}</b></div>
+    <div class="field-hint" style="margin-bottom:12px;">Consultor: <b>${esc(STATE.consultor)}</b> · Safra: <b>${esc(STATE.safraAtual)}</b><br>Seu acesso: <b>${PERMISSOES[permissaoDe(STATE.consultor)].icon} ${PERMISSOES[permissaoDe(STATE.consultor)].label}</b></div>
     <button class="btn btn-block" id="cfgSafra">🗓️ Trocar safra</button>
     <button class="btn btn-block" style="margin-top:8px;" id="cfgSenha">🔑 Trocar minha senha</button>
-    ${ehResponsavel() ? `<button class="btn btn-block" style="margin-top:8px;" id="cfgSenhas">👥 Senhas dos consultores</button>` : ''}
+    ${ehResponsavel() ? `<button class="btn btn-block" style="margin-top:8px;" id="cfgSenhas">👥 Usuários e permissões</button>` : ''}
     <button class="btn btn-block" style="margin-top:8px;" id="cfgTrocar">🚪 Sair (trocar de consultor)</button>
     <button class="btn btn-block btn-yellow" style="margin-top:8px;" id="cfgBackup">💾 Backup e restauração</button>
     <button class="btn btn-block" style="margin-top:8px;" id="cfgInstalar">📲 Instalar no celular</button>
@@ -2399,7 +3047,7 @@ function abrirConfiguracoes(){
   document.getElementById('cfgFechar').addEventListener('click', closeModal);
   document.getElementById('cfgTrocar').addEventListener('click', trocarConsultor);
   document.getElementById('cfgSenha').addEventListener('click', ()=>abrirCriarSenha({ pedirAtual:true }));
-  const bS = document.getElementById('cfgSenhas'); if(bS) bS.addEventListener('click', abrirGerenciarSenhas);
+  const bS = document.getElementById('cfgSenhas'); if(bS) bS.addEventListener('click', abrirGerenciarUsuarios);
   document.getElementById('cfgSafra').addEventListener('click', abrirSeletorSafra);
   document.getElementById('cfgBackup').addEventListener('click', abrirBackup);
   document.getElementById('cfgInstalar').addEventListener('click', ()=>{ closeModal(); instalarApp(); });
@@ -2708,7 +3356,8 @@ function renderResultados(){
       <button class="btn btn-sm btn-primary grow" id="resCompleto">🧪 Relatório estatístico</button>
       <button class="btn btn-sm" id="resXlsx">📊 Excel</button>
     </div>
-    <button class="btn btn-yellow btn-block" id="resRede" style="margin-top:8px;">📄 Relatório da rede (PDF) — todos os locais</button>`;
+    <button class="btn btn-yellow btn-block" id="resRede" style="margin-top:8px;">📄 Relatório da rede (PDF) — todos os locais</button>
+    <button class="btn btn-block" id="resAval" style="margin-top:8px;">📋 Relatório por avaliação (ex.: só estande inicial) — escolha as fazendas</button>`;
   document.querySelectorAll('[data-restipo]').forEach(b=>b.addEventListener('click', ()=>{ STATE.resTipo=b.dataset.restipo; renderResultados(); }));
   document.querySelectorAll('[data-resvista]').forEach(b=>b.addEventListener('click', ()=>{ STATE.resVista=b.dataset.resvista; renderResultados(); document.getElementById('resPainel')?.scrollIntoView({ block:'start' }); }));
   const bp = document.getElementById('resPainel'); if(bp) bp.addEventListener('click', ()=>{ STATE.resVista=null; renderResultados(); });
@@ -2720,6 +3369,7 @@ function renderResultados(){
   document.getElementById('resCompleto').addEventListener('click', ()=>abrirEstatisticas(campos, varKey));
   document.getElementById('resXlsx').addEventListener('click', ()=>exportarExcel(campos));
   document.getElementById('resRede').addEventListener('click', ()=>gerarRelatorioRedePDF(campos, tipoDif));
+  document.getElementById('resAval').addEventListener('click', ()=>abrirRelatorioAvaliacao({ tipo: tipoDif ? 'difusao' : 'protocolo', safra: STATE.safraAtual, fazendas:null }));
 }
 
 
@@ -3076,6 +3726,7 @@ const FERR_WIRE = {
       const d = vals.slice();
       const box = document.getElementById('cv_res');
       const xref = sem>0 ? 100/sem : NaN;
+      if(!(sem>0)){ box.innerHTML = `<div class="field-hint">Informe as sementes por metro da regulagem — é a partir delas que se calcula a distância ideal, as falhas e as duplas.</div>`; return; }
       if(d.length<2){ box.innerHTML = resultadoHTML([[!isNaN(xref)?fmt(xref,1)+' cm':'—','Distância ideal entre plantas'],[sem>0&&esp>0?fmtInt(calcPopTeoricaHa(sem,esp))+'/ha':'—','População teórica']]) + `<div class="field-hint" style="margin-top:6px;">Adicione pelo menos 2 medidas para calcular o CV (o ideal é 20 ou mais).</div>`; return; }
       const m = media(d), sd = desvioPadrao(d,m), cv = sd/m*100;
       const duplos = d.filter(x=>x<0.5*xref).length, falhos = d.filter(x=>x>1.5*xref).length, aceit = d.length-duplos-falhos;
@@ -3476,6 +4127,7 @@ function campoCardHTML(campo){
 ------------------------------------------------------------------*/
 async function abrirNovoCampo(tipo){
   const id = await criarCampo({ tipo: tipo==="difusao" ? "difusao" : "protocolo" });
+  if(!id) return;
   STATE.origemLista = tipo==="difusao" ? "difusao" : "protocolos";
   STATE.campoAbertoId = id;
   STATE.telaAtual = "campo";
@@ -3517,7 +4169,8 @@ function renderCampoDetail(){
     el.innerHTML = `<div class="empty-state">Campo não encontrado.</div>`;
     return;
   }
-  const editavel = podeEditar(campo);
+  const editavel = podeEditar(campo);          // quem criou: grava direto, exclui, escolhe materiais
+  const alteravel = podeAlterarForm(campo);    // outros com permissão: alteram com aprovação
   const materiais = materiaisAtivos(campo);
   const excluidos = materiaisExcluidos(campo);
   const colhidos = materiais.filter(m=>m.colheita?.pesoColhidoKg).length;
@@ -3526,9 +4179,10 @@ function renderCampoDetail(){
     <div class="detail-header">
       <button class="btn btn-sm" id="btnVoltar">← Voltar</button>
       <h1>${esc(campo.fazenda || 'Novo campo')}${ehDifusao(campo)?' <span class="badge badge-estande" style="vertical-align:middle;">Difusão</span>':''}</h1>
-      ${editavel ? `<button class="btn btn-sm btn-danger" id="btnExcluir">Excluir</button>` : `<span class="badge badge-implantacao">Somente leitura</span>`}
+      ${editavel ? `<button class="btn btn-sm btn-danger" id="btnExcluir">Excluir</button>` : badgePermissaoCampo(campo)}
     </div>
-    ${!editavel ? `<div class="field-hint" style="margin-bottom:10px;">Este campo foi criado por <b>${esc(campo.consultor)}</b> — apenas ele(a) pode editar. Você pode visualizar os dados.</div>` : ""}
+    ${htmlPermissaoCampo(campo)}
+    <div class="aviso-pend" data-campo="${esc(campo.id)}"></div>
 
     <div id="dadosLocalWrap"></div>
     ${tplCronograma(campo)}
@@ -3561,8 +4215,9 @@ function renderCampoDetail(){
   document.getElementById('btnCroqui').addEventListener('click', ()=>gerarCroquiPDF(STATE.campos.find(c=>c.id===campo.id)||campo));
   document.getElementById('btnRelatorioCampo').addEventListener('click', ()=>abrirModalRelatorioCampo(campo));
 
-  document.getElementById('dadosLocalWrap').innerHTML = tplDadosLocal(campo, editavel);
-  wireDadosLocal(campo, editavel);
+  document.getElementById('dadosLocalWrap').innerHTML = tplDadosLocal(campo, alteravel);
+  wireDadosLocal(campo, alteravel);
+  atualizarAvisosPendentes();
 
   document.getElementById('pluviometriaWrap').innerHTML = tplResumoChuva(campo);
 
@@ -4747,6 +5402,7 @@ function wireGuia(item){
   if($('gComparar')) $('gComparar').addEventListener('click', ()=>{ g.view='comparar'; g.aval={ status:null, grau:null, obs:'' }; g.fotoNaBase=false; renderGuia(); });
   on('[data-refnav]', el=>{ const n = (STATE.refFotos[chaveRef(g.cat,item.k)]||[]).length; g.refIdx = (g.refIdx + parseInt(el.dataset.refnav,10) + n) % n; renderGuia(); });
   on('[data-refrm]', async (el,e)=>{ e.preventDefault(); if(!confirm("Remover esta foto da base de referência?")) return;
+    if(bloqueadoLeitura('alterar a base de fotos')) return;
     try{ await removerRefFoto(g.cat, item.k, el.dataset.refrm); g.refIdx=0; renderGuia(); toast("Foto removida da base"); }catch(err){ console.error(err); toast("Erro ao remover — verifique a conexão"); } });
   const fotoIn = $('gFotoInput');
   if(fotoIn) fotoIn.addEventListener('change', async ()=>{
@@ -4767,6 +5423,7 @@ function wireGuia(item){
   });
   if($('gAddBase')) $('gAddBase').addEventListener('click', async ()=>{
     const b = $('gAddBase'); b.disabled = true; b.textContent = "Enviando...";
+    if(bloqueadoLeitura('alterar a base de fotos')) return;
     try{ await adicionarRefFoto(g.cat, item.k, g.foto, { fazenda: g.ctx?.campo?.fazenda }); g.fotoNaBase = true; g.refIdx = 0; renderGuia(); toast("Foto adicionada à base de referência ✓"); }
     catch(err){ console.error(err); toast("Erro ao enviar — verifique a conexão"); b.disabled=false; b.textContent="⭐ Usar minha foto como referência da equipe"; }
   });
@@ -4920,6 +5577,7 @@ function renderMaterialDetail(){
   const mat = (campo.materiais||[]).find(m=>m.id===STATE.materialAbertoId);
   if(!mat){ el.innerHTML = `<div class="empty-state">Material não encontrado.</div>`; return; }
   const editavel = podeEditar(campo);
+  const alteravel = podeAlterarForm(campo);
 
   el.innerHTML = `
     <div class="detail-header">
@@ -4928,8 +5586,10 @@ function renderMaterialDetail(){
         <h1 style="margin-bottom:2px;">${esc(rotuloMaterial(campo, mat))}</h1>
         <div class="campo-sub">${esc(campo.fazenda||'—')} · ${esc(campo.produtor||'—')} · ${esc(campo.safra||'—')}</div>
       </div>
-      ${editavel ? `<div class="hstack" style="gap:6px;flex:none;"><button class="btn btn-sm" id="btnEditarMaterial">✏️ Editar</button><button class="btn btn-sm btn-danger" id="btnExcluirMaterial">Excluir</button></div>` : `<span class="badge badge-implantacao">Leitura</span>`}
+      ${editavel ? `<div class="hstack" style="gap:6px;flex:none;"><button class="btn btn-sm" id="btnEditarMaterial">✏️ Editar</button><button class="btn btn-sm btn-danger" id="btnExcluirMaterial">Excluir</button></div>` : badgePermissaoCampo(campo)}
     </div>
+    ${htmlPermissaoCampo(campo)}
+    <div class="aviso-pend" data-campo="${esc(campo.id)}" data-mat="${esc(mat.id)}"></div>
     ${mat.foraEstatistica ? `<div class="field-hint" style="background:#fdeeee;border-radius:10px;padding:8px 10px;margin-bottom:10px;color:var(--ink);">🚫 <b>Fora da estatística final</b>${mat.motivoForaEstat?` — ${esc(mat.motivoForaEstat)}`:''}. Os dados continuam salvos, só não entram no ranking, médias e PDFs de resultado. Toque em ✏️ Editar para incluir de volta.</div>` : ''}
     <div class="tabs" id="tabsBarMat">
       ${tabsDoCampo(campo).map(t=>`
@@ -4951,7 +5611,8 @@ function renderMaterialDetail(){
   document.querySelectorAll('#tabsBarMat .tab').forEach(btn=>{
     btn.addEventListener('click', ()=>{ STATE.tabAtiva = btn.dataset.tab; STATE.fotosNovas=[]; renderMaterialDetail(); });
   });
-  renderTabContentMaterial(campo, mat, editavel);
+  renderTabContentMaterial(campo, mat, alteravel);
+  atualizarAvisosPendentes();
 }
 
 function avancarProximoMaterialLanc(campo, etapaKey, materialIdRecemSalvo){
@@ -4988,7 +5649,7 @@ function renderTabContentMaterial(campo, mat, editavel){
   else if(STATE.tabAtiva==="sanidadeAltura") wrap.innerHTML = tplSanidadeAltura(mat, editavel);
   else if(STATE.tabAtiva==="colheita") wrap.innerHTML = tplColheita(campo, mat, editavel);
   wireTabEventsMaterial(campo, mat, editavel);
-  anexarBlocoFotos(wrap, campo, mat, STATE.tabAtiva, editavel);
+  anexarBlocoFotos(wrap, campo, mat, STATE.tabAtiva, podeEditar(campo));
   { const bp = wrap.querySelector('#btnPdfColheitaFinal'); if(bp) bp.addEventListener('click', ()=>abrirModalRelatorioCampo(STATE.campos.find(c=>c.id===campo.id)||campo)); }
 }
 
@@ -5556,6 +6217,7 @@ function renderLancamento(){
         </div>
       </div>
       ${tabsHTML}
+      <button type="button" class="btn btn-sm btn-block" id="btnRelAvalLanc" style="margin:2px 0 6px;">📋 Relatório desta avaliação (PDF/Excel) — escolha as fazendas</button>
       <div class="section-title">Selecione o campo</div>
       ${camposComMateriais.length===0 ? `<div class="empty-state">Nenhum campo com materiais cadastrados ainda. Cadastre um campo e selecione materiais do protocolo primeiro.</div>` : `
         <div class="vstack" id="listaCamposLanc" style="gap:8px;">
@@ -5580,6 +6242,7 @@ function renderLancamento(){
     document.querySelectorAll('#tabsBarLanc .tab').forEach(btn=>{
       btn.addEventListener('click', ()=>{ STATE.lancEtapa = btn.dataset.etapa; STATE.lancMaterialAberto=null; renderLancamento(); });
     });
+    document.getElementById('btnRelAvalLanc').addEventListener('click', ()=>abrirRelatorioAvaliacao({ etapa: STATE.lancEtapa, tipo:'protocolo', safra: STATE.safraAtual, fazendas:null }));
     document.querySelectorAll('#listaCamposLanc .campo-card').forEach(row=>{
       row.addEventListener('click', ()=>{ STATE.lancCampoId = row.dataset.campoid; STATE.lancMaterialAberto=null; renderLancamento(); });
     });
@@ -5588,7 +6251,7 @@ function renderLancamento(){
 
   const campo = STATE.campos.find(c=>c.id===STATE.lancCampoId);
   if(!campo){ STATE.lancCampoId = null; renderLancamento(); return; }
-  const editavel = podeEditar(campo);
+  const editavel = podeAlterarForm(campo); // de outro consultor: vira pedido de alteração
   const mats = materiaisAtivos(campo);
 
   el.innerHTML = `
@@ -5598,11 +6261,13 @@ function renderLancamento(){
         <h1 style="margin-bottom:2px;">${esc(campo.fazenda||'Campo sem nome')}</h1>
         <div class="campo-sub">${esc(campo.produtor||'—')} · ${esc(campo.safra||'—')}</div>
       </div>
-      ${!editavel?`<span class="badge badge-implantacao">Leitura</span>`:''}
+      ${badgePermissaoCampo(campo)}
     </div>
     ${tabsHTML}
     <div class="section-title">${etapa.icon} ${etapa.label} — ${mats.length} material(is)</div>
-    ${!editavel ? `<div class="field-hint" style="margin-bottom:10px;">Este campo foi criado por <b>${esc(campo.consultor)}</b> — apenas ele(a) pode editar. Você pode visualizar os dados.</div>` : ""}
+    ${htmlPermissaoCampo(campo)}
+    <div class="aviso-pend" data-campo="${esc(campo.id)}"></div>
+    <button type="button" class="btn btn-sm btn-block" id="btnRelAvalCampo" style="margin-bottom:10px;">📋 Relatório de ${esc(etapa.label.toLowerCase())} desta fazenda</button>
     ${mats.length===0 ? `<div class="empty-state">Este campo ainda não tem materiais selecionados.</div>` : `
       <div class="vstack" id="listaMateriaisLanc" style="gap:8px;">
         ${mats.map(m=>renderLancMaterialRow(m, etapa, campo)).join('')}
@@ -5610,6 +6275,7 @@ function renderLancamento(){
     `}
   `;
 
+  document.getElementById('btnRelAvalCampo').addEventListener('click', ()=>abrirRelatorioAvaliacao({ etapa: STATE.lancEtapa, tipo: ehDifusao(campo)?'difusao':'protocolo', safra: campo.safra||SAFRA_PADRAO, fazendas:[campo.id] }));
   document.getElementById('btnVoltarLancCampos').addEventListener('click', ()=>{
     STATE.lancCampoId = null; STATE.lancMaterialAberto = null; renderLancamento();
   });
@@ -5617,6 +6283,7 @@ function renderLancamento(){
     btn.addEventListener('click', ()=>{ STATE.lancEtapa = btn.dataset.etapa; STATE.lancMaterialAberto=null; renderLancamento(); });
   });
   wireLancMateriaisList(campo, mats, etapa, editavel);
+  atualizarAvisosPendentes();
 }
 
 function renderLancMaterialRow(mat, etapa, campo){
@@ -5663,7 +6330,7 @@ function wireLancMateriaisList(campo, mats, etapa, editavel){
     if(wrap){
       wrap.innerHTML = tplEtapaLancamento(campo, abertoMat, etapa, editavel);
       wireEtapaLancamento(campo, abertoMat, etapa, editavel);
-      anexarBlocoFotos(wrap, campo, abertoMat, etapa.key, editavel);
+      anexarBlocoFotos(wrap, campo, abertoMat, etapa.key, podeEditar(campo));
       { const bp = wrap.querySelector('#btnPdfColheitaFinal'); if(bp) bp.addEventListener('click', ()=>abrirModalRelatorioCampo(STATE.campos.find(c=>c.id===campo.id)||campo)); }
     }
   }
@@ -6307,6 +6974,254 @@ function exportarPDF(campos){
   rodapePDF(doc);
   doc.save(`urtigao_no_campo_${todayISO()}.pdf`);
   toast("PDF exportado ✓");
+}
+
+/* ---------------------------------------------------------------
+   15c) RELATÓRIO POR AVALIAÇÃO (uma etapa só — ex.: só estande inicial /
+   população inicial), escolhendo as fazendas. PDF ou Excel.
+------------------------------------------------------------------*/
+function dapAvaliacao(campo, dataISO){
+  if(!campo.dataPlantio || !dataISO) return NaN;
+  const d = Math.round((new Date(dataISO+"T12:00:00") - new Date(campo.dataPlantio+"T12:00:00")) / 86400000);
+  return isNaN(d) ? NaN : d;
+}
+const vOuVazio = v => (v==null || (typeof v==='number' && isNaN(v)) || v==='') ? '' : v;
+const arred = (v, c) => (v==null || v==='' || isNaN(v)) ? '' : Number(Number(v).toFixed(c));
+// Colunas de cada avaliação. k = chave, t = título, n = casas decimais (numérica), m = entra na média
+const REL_AVAL = {
+  estande: {
+    titulo:"Estande inicial (população inicial)", curto:"Estande inicial",
+    feito: (c,m)=> !!m.estandeInicial?.plantasContadas,
+    cols:[
+      { k:'data', t:'Data' }, { k:'dap', t:'Dias após plantio', n:0 }, { k:'sem', t:'Sementes/m', n:1, m:true },
+      { k:'metros', t:'Metros aval.', n:1 }, { k:'plantas', t:'Plantas contadas', n:0 },
+      { k:'plm', t:'Plantas/m', n:1, m:true }, { k:'popT', t:'Pop. teórica (pl/ha)', n:0, m:true },
+      { k:'popO', t:'Pop. obtida (pl/ha)', n:0, m:true }, { k:'estab', t:'% estab.', n:0, m:true }, { k:'obs', t:'Observações' }
+    ],
+    linha:(c,m)=>{
+      const ei = m.estandeInicial||{};
+      const popT = calcPopTeoricaHa(m.sementesPorMetro, c.espacamentoCm);
+      const popO = calcPlantasHa(ei.plantasContadas, ei.metrosAvaliados, c.espacamentoCm);
+      const pl = num(ei.plantasContadas), mt = num(ei.metrosAvaliados);
+      return { data: ei.data||'', dap: vOuVazio(dapAvaliacao(c, ei.data)), sem: vOuVazio(num(m.sementesPorMetro)),
+        metros: vOuVazio(mt), plantas: vOuVazio(pl), plm: (pl>=0 && mt>0) ? arred(pl/mt,2) : '',
+        popT: popT ? Math.round(popT) : '', popO: !isNaN(popO) ? Math.round(popO) : '',
+        estab: (!isNaN(popO) && popT) ? arred(popO/popT*100,1) : '', obs: ei.observacoes||'' };
+    },
+    destaque:'popO'
+  },
+  engalhamento: {
+    titulo:"Engalhamento", curto:"Engalhamento",
+    feito: (c,m)=> m.engalhamento?.nota!=null,
+    cols:[ { k:'data', t:'Data' }, { k:'dap', t:'Dias após plantio', n:0 }, { k:'nota', t:'Nota (1–5)', n:1, m:true }, { k:'notaTxt', t:'Conceito' }, { k:'obs', t:'Observações' } ],
+    linha:(c,m)=>{ const e = m.engalhamento||{};
+      return { data:e.data||'', dap: vOuVazio(dapAvaliacao(c, e.data)), nota: e.nota!=null ? Number(e.nota) : '', notaTxt: e.nota!=null ? (NOTA_QUALI.find(n=>n.v===Number(e.nota))||{}).label||'' : '', obs:e.observacoes||'' }; },
+    destaque:'nota'
+  },
+  sanidadeAltura: {
+    titulo:"Sanidade e altura", curto:"Sanidade e altura",
+    feito: (c,m)=> m.sanidadeAltura?.nota!=null,
+    cols:[ { k:'data', t:'Data' }, { k:'dap', t:'Dias após plantio', n:0 }, { k:'altura', t:'Altura (cm)', n:0, m:true }, { k:'nota', t:'Nota sanidade (1–5)', n:1, m:true },
+      { k:'ocorr', t:'Ocorrências' }, { k:'obs', t:'Observações' } ],
+    linha:(c,m)=>{ const sa = m.sanidadeAltura||{};
+      return { data:sa.data||'', dap: vOuVazio(dapAvaliacao(c, sa.data)), altura: vOuVazio(num(sa.alturaCm)), nota: sa.nota!=null ? Number(sa.nota) : '',
+        ocorr: diagnosticosDoMaterial(sa).map(d=>`${nomeItemGuia(d.cat,d.item)}${d.grau!=null?' (grau '+d.grau+')':''}`).join('; '), obs: sa.observacoes||'' }; },
+    destaque:'nota'
+  },
+  colheita: {
+    titulo:"Colheita (produtividade)", curto:"Colheita",
+    feito: (c,m)=> !!m.colheita?.pesoColhidoKg,
+    cols:[ { k:'data', t:'Data' }, { k:'ciclo', t:'Ciclo (dias)', n:0, m:true }, { k:'area', t:'Área colh. (m²)', n:1 },
+      { k:'peso', t:'Peso colhido (kg)', n:2 }, { k:'umid', t:'Umidade %', n:1, m:true }, { k:'imp', t:'Impureza %', n:1 },
+      { k:'pesoCorr', t:'Peso corrigido (kg)', n:2 }, { k:'kgha', t:'kg/ha', n:0, m:true }, { k:'scha', t:'sc/ha', n:1, m:true },
+      { k:'pms', t:'PMS (g)', n:0, m:true }, { k:'popF', t:'Pop. final (pl/ha)', n:0, m:true }, { k:'acam', t:'Acamamento (1–5)', n:1, m:true } ],
+    linha:(c,m)=>{ const co = m.colheita||{}, sf = co.standFinal||{};
+      const p = produtividadeMaterial(c, m), popF = calcPlantasHa(sf.plantasContadas, sf.metrosAvaliados, c.espacamentoCm), ciclo = cicloDias(c, m);
+      return { data: co.data||'', ciclo: vOuVazio(ciclo), area: !isNaN(p.areaHa) ? arred(p.areaHa*10000,1) : '', peso: vOuVazio(num(co.pesoColhidoKg)),
+        umid: vOuVazio(num(co.umidadePct)), imp: vOuVazio(num(co.impurezaPct)), pesoCorr: !isNaN(p.corrigido) ? arred(p.corrigido,2) : '',
+        kgha: !isNaN(p.kgHa) ? Math.round(p.kgHa) : '', scha: !isNaN(p.scHa) ? arred(p.scHa,1) : '', pms: vOuVazio(num(co.pmsG)),
+        popF: !isNaN(popF) ? Math.round(popF) : '', acam: co.acamamentoNota!=null ? Number(co.acamamentoNota) : '' }; },
+    destaque:'scha'
+  }
+};
+function fmtCelRel(v, col){
+  if(v==='' || v==null) return '—';
+  if(col.k==='data' && typeof v==='string') return fmtDate(v);
+  if(typeof v==='number') return col.n===0 ? fmtInt(v) : fmt(v, col.n??1);
+  return String(v);
+}
+function camposDoRelatorio(cfg){
+  const lista = cfg.tipo==='difusao' ? camposDifusao() : camposProtocolo();
+  return lista.filter(c=>(c.safra||SAFRA_PADRAO)===cfg.safra)
+    .sort((a,b)=>String(a.fazenda||'').localeCompare(String(b.fazenda||''),'pt-BR') || String(a.produtor||'').localeCompare(String(b.produtor||''),'pt-BR'));
+}
+// Monta os dados: por fazenda (linhas dos materiais) + resumo por material entre as fazendas.
+function dadosRelatorioAvaliacao(cfg){
+  const def = REL_AVAL[cfg.etapa];
+  const campos = camposDoRelatorio(cfg).filter(c=>cfg.fazendas.includes(c.id));
+  const blocos = campos.map(c=>{
+    const linhas = materiaisAtivos(c).map(m=>{
+      const feito = def.feito(c, m);
+      return { campo:c, mat:m, numero: numeroMaterial(c,m), material: m.nome||'(sem nome)', feito, fora: !!m.foraEstatistica, v: feito ? def.linha(c, m) : {} };
+    }).filter(l=>l.feito || cfg.pendentes);
+    const medias = {};
+    def.cols.filter(col=>col.m).forEach(col=>{
+      const vals = linhas.filter(l=>l.feito && !l.fora).map(l=>l.v[col.k]).filter(v=>typeof v==='number' && !isNaN(v));
+      medias[col.k] = vals.length ? media(vals) : '';
+    });
+    return { campo:c, linhas, medias, feitos: linhas.filter(l=>l.feito).length, total: materiaisAtivos(c).length };
+  });
+  // resumo por material (média entre as fazendas selecionadas; "fora da estatística" não entra)
+  const porMat = {};
+  blocos.forEach(b=>b.linhas.forEach(l=>{
+    if(!l.feito || l.fora) return;
+    const g = porMat[l.material] = porMat[l.material] || { material:l.material, numero:l.numero, locais:0, vals:{} };
+    g.locais++;
+    def.cols.filter(col=>col.m).forEach(col=>{ const v = l.v[col.k]; if(typeof v==='number' && !isNaN(v)) (g.vals[col.k] = g.vals[col.k]||[]).push(v); });
+  }));
+  const resumo = Object.values(porMat).map(g=>{
+    const o = { material:g.material, numero:g.numero, locais:g.locais };
+    def.cols.filter(col=>col.m).forEach(col=>{ o[col.k] = g.vals[col.k] ? media(g.vals[col.k]) : ''; });
+    return o;
+  }).sort((a,b)=> (typeof b[def.destaque]==='number' ? b[def.destaque] : -Infinity) - (typeof a[def.destaque]==='number' ? a[def.destaque] : -Infinity));
+  return { def, blocos, resumo };
+}
+
+function abrirRelatorioAvaliacao(pre){
+  const cfg = STATE.relAval = Object.assign(STATE.relAval || { etapa:'estande', tipo:'protocolo', safra:STATE.safraAtual, fazendas:null, pendentes:false }, pre||{});
+  const todos = camposDoRelatorio(cfg);
+  if(!Array.isArray(cfg.fazendas)) cfg.fazendas = todos.map(c=>c.id);
+  cfg.fazendas = cfg.fazendas.filter(id=>todos.some(c=>c.id===id));
+  const safras = Array.from(new Set(STATE.campos.map(c=>c.safra||SAFRA_PADRAO).concat([STATE.safraAtual]))).sort().reverse();
+  const def = REL_AVAL[cfg.etapa];
+  openModal(`
+    <h3>📋 Relatório por avaliação</h3>
+    <p class="field-hint" style="margin-bottom:10px;">Gera o relatório de <b>uma avaliação só</b> (ex.: só o estande inicial / população inicial), das fazendas que você marcar.</p>
+    <div class="field"><label>Avaliação</label>
+      <select id="raEtapa">${Object.entries(REL_AVAL).map(([k,d])=>`<option value="${k}" ${k===cfg.etapa?'selected':''}>${esc(d.titulo)}</option>`).join('')}</select></div>
+    <div class="grid2">
+      <div class="field"><label>Campos</label>
+        <select id="raTipo"><option value="protocolo" ${cfg.tipo==='protocolo'?'selected':''}>Protocolo</option><option value="difusao" ${cfg.tipo==='difusao'?'selected':''}>Difusão</option></select></div>
+      <div class="field"><label>Safra</label>
+        <select id="raSafra">${safras.map(sf=>`<option ${sf===cfg.safra?'selected':''}>${esc(sf)}</option>`).join('')}</select></div>
+    </div>
+    <div class="hstack" style="justify-content:space-between;align-items:center;margin:4px 0 6px;">
+      <b style="font-size:13px;" id="raCont">Fazendas (${cfg.fazendas.length} de ${todos.length})</b>
+      <span><button type="button" class="btn btn-sm btn-ghost" id="raTodas">Todas</button><button type="button" class="btn btn-sm btn-ghost" id="raNenhuma">Nenhuma</button></span>
+    </div>
+    <div class="vstack" style="gap:4px;max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:12px;padding:8px;">
+      ${todos.length ? todos.map(c=>{
+        const mats = materiaisAtivos(c), feitos = mats.filter(m=>def.feito(c,m)).length;
+        return `<label class="hstack" style="gap:8px;font-size:13px;align-items:flex-start;padding:4px 2px;">
+          <input type="checkbox" data-rafaz="${esc(c.id)}" ${cfg.fazendas.includes(c.id)?'checked':''} style="margin-top:3px;">
+          <span class="grow"><b>${esc(c.fazenda||'(sem fazenda)')}</b>${c.produtor?` · ${esc(c.produtor)}`:''}<br><span class="field-hint" style="margin:0;">${esc(c.consultor||'')} · ${feitos} de ${mats.length} avaliado(s)</span></span>
+        </label>`; }).join('') : `<div class="field-hint">Nenhum campo nesta safra.</div>`}
+    </div>
+    <label class="hstack" style="gap:8px;font-size:13px;margin:10px 0;"><input type="checkbox" id="raPend" ${cfg.pendentes?'checked':''}> Mostrar também os materiais ainda não avaliados</label>
+    <div class="grid2">
+      <button type="button" class="btn btn-primary" id="raPdf">📄 Gerar PDF</button>
+      <button type="button" class="btn" id="raXlsx">📊 Gerar Excel</button>
+    </div>
+    <button type="button" class="btn btn-block" style="margin-top:8px;" id="raFechar">Fechar</button>`);
+  const reabrir = ()=>abrirRelatorioAvaliacao();
+  document.getElementById('raFechar').addEventListener('click', closeModal);
+  document.getElementById('raEtapa').addEventListener('change', e=>{ cfg.etapa = e.target.value; reabrir(); });
+  document.getElementById('raTipo').addEventListener('change', e=>{ cfg.tipo = e.target.value; cfg.fazendas = null; reabrir(); });
+  document.getElementById('raSafra').addEventListener('change', e=>{ cfg.safra = e.target.value; cfg.fazendas = null; reabrir(); });
+  document.getElementById('raTodas').addEventListener('click', ()=>{ cfg.fazendas = todos.map(c=>c.id); reabrir(); });
+  document.getElementById('raNenhuma').addEventListener('click', ()=>{ cfg.fazendas = []; reabrir(); });
+  document.querySelectorAll('[data-rafaz]').forEach(cb=>cb.addEventListener('change', ()=>{
+    const id = cb.dataset.rafaz;
+    cfg.fazendas = cb.checked ? Array.from(new Set(cfg.fazendas.concat([id]))) : cfg.fazendas.filter(x=>x!==id);
+    const cont = document.getElementById('raCont'); if(cont) cont.textContent = `Fazendas (${cfg.fazendas.length} de ${todos.length})`;
+  }));
+  document.getElementById('raPend').addEventListener('change', e=>{ cfg.pendentes = e.target.checked; });
+  const validar = ()=>{
+    if(!cfg.fazendas.length){ toast("Marque pelo menos uma fazenda"); return null; }
+    const dados = dadosRelatorioAvaliacao(cfg);
+    if(!dados.blocos.some(b=>b.linhas.length)){ toast(`Nenhum material com ${REL_AVAL[cfg.etapa].curto.toLowerCase()} lançado nas fazendas marcadas`); return null; }
+    return dados;
+  };
+  document.getElementById('raPdf').addEventListener('click', ()=>{ const d = validar(); if(d) gerarRelatorioAvaliacaoPDF(cfg, d); });
+  document.getElementById('raXlsx').addEventListener('click', ()=>{ const d = validar(); if(d) gerarRelatorioAvaliacaoExcel(cfg, d); });
+}
+
+function nomeArquivoRel(cfg, ext){
+  const base = semAcento(REL_AVAL[cfg.etapa].curto).toLowerCase().replace(/[^a-z0-9]+/g,'_');
+  return `relatorio_${base}_${String(cfg.safra).replace('/','-')}_${todayISO()}.${ext}`;
+}
+function gerarRelatorioAvaliacaoPDF(cfg, dados){
+  if(typeof window.jspdf==="undefined"){ toast("Biblioteca de PDF não carregou — verifique sua conexão"); return; }
+  const { def, blocos, resumo } = dados;
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ orientation:"landscape", unit:"pt" });
+  const H = doc.internal.pageSize.getHeight();
+  const blocosComLinhas = blocos.filter(b=>b.linhas.length);
+  doc.setFontSize(16); doc.setTextColor(11,89,48);
+  doc.text(`Relatório de avaliação — ${def.titulo}`, 30, Y0);
+  doc.setFontSize(9); doc.setTextColor(90,107,98);
+  doc.text(`Safra ${cfg.safra} · ${cfg.tipo==='difusao'?'Difusão':'Protocolo'} · ${blocosComLinhas.length} fazenda(s) · gerado por ${STATE.consultor} em ${new Date().toLocaleString('pt-BR')}`, 30, Y0+15);
+  let y = Y0 + 30;
+  const head = ['Nº','Material'].concat(def.cols.map(c=>c.t));
+  blocosComLinhas.forEach(b=>{
+    const c = b.campo;
+    if(y > H - 120){ doc.addPage(); y = Y0; }
+    doc.setFontSize(11.5); doc.setTextColor(11,89,48); doc.setFont(undefined,'bold');
+    doc.text(`${c.fazenda||'(sem fazenda)'}${c.produtor?' — '+c.produtor:''}`, 30, y);
+    doc.setFont(undefined,'normal'); doc.setFontSize(8.5); doc.setTextColor(90,107,98);
+    doc.text(`Consultor: ${c.consultor||'—'} · Plantio: ${c.dataPlantio?fmtDate(c.dataPlantio):'—'} · Espaçamento: ${c.espacamentoCm?fmt(num(c.espacamentoCm),0)+' cm':'—'} · ${b.feitos} de ${b.total} material(is) avaliado(s)`, 30, y+12);
+    const body = b.linhas.map(l=>[ l.numero??'', l.material + (l.fora?' (fora da estat.)':'') ]
+      .concat(def.cols.map(col=> l.feito ? fmtCelRel(l.v[col.k], col) : (col===def.cols[0] ? 'não avaliado' : ''))));
+    const temMedia = def.cols.some(col=>col.m && b.medias[col.k]!=='');
+    const foot = temMedia ? [['', 'Média'].concat(def.cols.map(col=> col.m ? fmtCelRel(b.medias[col.k]==='' ? '' : b.medias[col.k], Object.assign({}, col, { k:'x', n: col.n===0 ? 0 : (col.n??1) })) : ''))] : undefined;
+    doc.autoTable({
+      head:[head], body, foot, startY: y+18, margin: MARGEM_PDF, styles:{ fontSize:7.6, cellPadding:3 },
+      headStyles:{ fillColor:[11,89,48], textColor:255 }, footStyles:{ fillColor:[252,226,59], textColor:[14,35,24], fontStyle:'bold' },
+      alternateRowStyles:{ fillColor:[231,247,239] }, showFoot:'lastPage'
+    });
+    y = doc.lastAutoTable.finalY + 26;
+  });
+  if(resumo.length && blocosComLinhas.length > 1){
+    doc.addPage(); y = Y0;
+    doc.setFontSize(13); doc.setTextColor(11,89,48);
+    doc.text(`Resumo por material — média das ${blocosComLinhas.length} fazendas`, 30, y);
+    const colsM = def.cols.filter(c=>c.m);
+    doc.autoTable({
+      head:[['#','Nº','Material','Locais'].concat(colsM.map(c=>c.t))],
+      body: resumo.map((r,i)=>[i+1, r.numero??'', r.material, r.locais].concat(colsM.map(col=>fmtCelRel(r[col.k], Object.assign({}, col, { k:'x', n: col.n===0 ? 0 : (col.n??1) }))))),
+      startY: y+12, margin: MARGEM_PDF, styles:{ fontSize:8, cellPadding:3.5 },
+      headStyles:{ fillColor:[11,89,48], textColor:255 }, alternateRowStyles:{ fillColor:[231,247,239] }
+    });
+    doc.setFontSize(7.5); doc.setTextColor(90,107,98);
+    doc.text('Médias simples entre as fazendas em que o material foi avaliado. Materiais "fora da estatística" não entram nas médias.', 30, doc.lastAutoTable.finalY + 14);
+  }
+  rodapePDF(doc);
+  doc.save(nomeArquivoRel(cfg, 'pdf'));
+  toast("PDF gerado ✓");
+}
+function gerarRelatorioAvaliacaoExcel(cfg, dados){
+  if(typeof XLSX==="undefined"){ toast("Biblioteca de Excel não carregou — verifique sua conexão"); return; }
+  const { def, blocos, resumo } = dados;
+  const linhas = [];
+  blocos.forEach(b=>b.linhas.forEach(l=>{
+    const o = { Fazenda: b.campo.fazenda||'', Produtor: b.campo.produtor||'', Consultor: b.campo.consultor||'', Safra: b.campo.safra||'',
+      'Data de plantio': b.campo.dataPlantio||'', 'Espaçamento (cm)': vOuVazio(num(b.campo.espacamentoCm)), 'Nº': l.numero??'', Material: l.material,
+      'Fora da estatística': l.fora ? 'Sim' : '', Situação: l.feito ? 'Avaliado' : 'Não avaliado' };
+    def.cols.forEach(col=>{ o[col.t] = l.feito ? (l.v[col.k] ?? '') : ''; });
+    linhas.push(o);
+  }));
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(linhas);
+  ws['!cols'] = Object.keys(linhas[0]||{}).map(k=>({ wch: Math.max(10, Math.min(28, k.length+2)) }));
+  XLSX.utils.book_append_sheet(wb, ws, def.curto.slice(0,31));
+  if(resumo.length){
+    const colsM = def.cols.filter(c=>c.m);
+    const rs = resumo.map((r,i)=>{ const o = { Posição:i+1, 'Nº': r.numero??'', Material:r.material, Locais:r.locais };
+      colsM.forEach(col=>{ o[`${col.t} (média)`] = typeof r[col.k]==='number' ? Number(r[col.k].toFixed(col.n===0?0:2)) : ''; }); return o; });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rs), "Resumo por material");
+  }
+  XLSX.writeFile(wb, nomeArquivoRel(cfg, 'xlsx'));
+  toast("Excel gerado ✓");
 }
 
 /* ---------------------------------------------------------------
