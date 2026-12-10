@@ -1015,7 +1015,7 @@ function subscribeCampos(){
       // só redesenha quando os dados mudam (não a cada mudança de status de envio)
       const mudou = !STATE.camposCarregados || snap.docChanges().length > 0;
       if(mudou){
-        STATE.campos = snap.docs.map(d=>({ id:d.id, ...d.data() }));
+        STATE.campos = snap.docs.map(d=>({ id:d.id, ...d.data() })).sort(ordemPlantio);
         STATE.camposCarregados = true;
         renderAll();
       }
@@ -2336,8 +2336,13 @@ function abrirSeletorSafra(){
     toast(`Safra ${STATE.safraAtual}`);
   }));
 }
-function camposProtocolo(){ return STATE.campos.filter(c=>!ehDifusao(c)); }
-function camposDifusao(){ return STATE.campos.filter(ehDifusao); }
+// Ordem dos campos em todo o app: data de plantio (mais antigo primeiro); sem data vão para o fim.
+function ordemPlantio(a,b){
+  const da = a.dataPlantio||'9999-99-99', db = b.dataPlantio||'9999-99-99';
+  return da.localeCompare(db) || String(a.fazenda||'').localeCompare(String(b.fazenda||''),'pt-BR') || String(a.produtor||'').localeCompare(String(b.produtor||''),'pt-BR');
+}
+function camposProtocolo(){ return STATE.campos.filter(c=>!ehDifusao(c)).sort(ordemPlantio); }
+function camposDifusao(){ return STATE.campos.filter(ehDifusao).sort(ordemPlantio); }
 // Número do material: no protocolo vem do catálogo (numeração única para
 // todos os campos); em campo de difusão é digitado no próprio material.
 function numeroMaterial(campo, mat){
@@ -2757,7 +2762,7 @@ function renderProtocolos(){
   el.innerHTML = `
     <div class="detail-header"><div class="grow">
       <h1 style="margin-bottom:2px;">🌱 Protocolos</h1>
-      <div class="campo-sub">Campos do protocolo de avaliação de materiais. Toque em "+" para cadastrar um novo.</div>
+      <div class="campo-sub">Campos do protocolo, em ordem de plantio (o mais antigo primeiro). Toque em "+" para cadastrar um novo.</div>
     </div></div>
     <div class="hstack" style="gap:8px;margin-bottom:10px;">
       <button class="btn btn-sm btn-yellow grow" id="protLista">📋 Lista do protocolo (${(STATE.catalogoItens||[]).length})</button>
@@ -3964,7 +3969,7 @@ function tplLancarChuva(){
   const produtores = Array.from(new Set(campos.map(c=>c.produtor||''))).sort((a,b)=>a.localeCompare(b,'pt-BR'));
   if(!produtores.includes(STATE.chuvaProdutor)) STATE.chuvaProdutor = produtores.length===1 ? produtores[0] : null;
   const doProdutor = STATE.chuvaProdutor==null ? [] : campos.filter(c=>(c.produtor||'')===STATE.chuvaProdutor)
-    .sort((a,b)=>(a.fazenda||'').localeCompare(b.fazenda||'','pt-BR'));
+    .sort(ordemPlantio);
   if(!doProdutor.some(c=>c.id===STATE.chuvaCampoId)) STATE.chuvaCampoId = doProdutor.length===1 ? doProdutor[0].id : null;
   const campo = doProdutor.find(c=>c.id===STATE.chuvaCampoId);
   const rasc = STATE.chuvaRascunho || {};
@@ -4045,7 +4050,7 @@ function wireLancarChuva(){
 function gerarRelatorioChuvasPDF(){
   if(typeof window.jspdf==="undefined"){ toast("Biblioteca de PDF não carregou — verifique sua conexão"); return; }
   const campos = STATE.campos.filter(c=>(c.chuvas||[]).length)
-    .sort((a,b)=>(a.produtor||'').localeCompare(b.produtor||'','pt-BR') || (a.fazenda||'').localeCompare(b.fazenda||'','pt-BR'));
+    .sort(ordemPlantio);
   if(!campos.length){ toast("Nenhuma chuva lançada ainda"); return; }
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({ orientation:"landscape", unit:"pt" });
@@ -4112,7 +4117,7 @@ function campoCardHTML(campo){
         <span>👤 ${esc(campo.consultor||'—')}</span>
         <span>🌱 ${materiais.length} material(is)</span>
         ${area>0 ? `<span>📐 ${fmtAreaStat(area)}</span>` : ""}
-        ${campo.dataPlantio ? `<span>🗓️ ${fmtDate(campo.dataPlantio)}</span>` : ""}
+        ${campo.dataPlantio ? `<span>🌱 Plantio ${fmtDate(campo.dataPlantio)}</span>` : `<span>🌱 Sem data de plantio</span>`}
         ${excluidos>0 ? `<span>🚫 ${excluidos} sem semente</span>` : ""}
       </div>
       ${(()=>{ const p = proximaAvaliacao(campo); if(!p) return '';
@@ -6229,7 +6234,7 @@ function renderLancamento(){
                 <div class="campo-top">
                   <div>
                     <div class="campo-material">${esc(c.fazenda||'(sem fazenda)')}</div>
-                    <div class="campo-sub">${esc(c.produtor||'—')} · ${esc(c.safra||'—')}${ehDifusao(c)?' · <b>Difusão</b>':''}</div>
+                    <div class="campo-sub">${esc(c.produtor||'—')} · ${c.dataPlantio?'🗓️ plantio '+fmtDate(c.dataPlantio):'sem data de plantio'}${ehDifusao(c)?' · <b>Difusão</b>':''}</div>
                   </div>
                   <span class="badge ${feitos===mats.length?'badge-colheita':'badge-implantacao'}">${feitos}/${mats.length} feito(s)</span>
                 </div>
@@ -7053,7 +7058,7 @@ function fmtCelRel(v, col){
 function camposDoRelatorio(cfg){
   const lista = cfg.tipo==='difusao' ? camposDifusao() : camposProtocolo();
   return lista.filter(c=>(c.safra||SAFRA_PADRAO)===cfg.safra)
-    .sort((a,b)=>String(a.fazenda||'').localeCompare(String(b.fazenda||''),'pt-BR') || String(a.produtor||'').localeCompare(String(b.produtor||''),'pt-BR'));
+    .sort(ordemPlantio);
 }
 // Monta os dados: por fazenda (linhas dos materiais) + resumo por material entre as fazendas.
 function dadosRelatorioAvaliacao(cfg){
@@ -7414,7 +7419,7 @@ function gerarRelatorioRedePDF(campos, difusao){
   const anova = anovaVar(campos, 'scHa');
   const est = stats.length>=2 ? estabilidadeVar(campos, 'scHa') : null;
   const cLoc = locais.map(id=>campos.find(c=>c.id===id)).filter(Boolean)
-    .sort((a,b)=>(a.fazenda||'').localeCompare(b.fazenda||'','pt-BR'));
+    .sort(ordemPlantio);
   const mediaLoc = id => media(Object.keys(tab).map(n=>tab[n][id]).filter(v=>v!=null));
   const G = media(stats.flatMap(s=>Object.values(tab[s.nome])));
   const safras = Array.from(new Set(cLoc.map(c=>c.safra||STATE.safraAtual))).join(', ');
